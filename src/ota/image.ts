@@ -170,7 +170,11 @@ export function inspectImage(bytes: Uint8Array, name?: string): ImageInfo {
       'The OTA service was not found in this image. It will run, but the board ' +
         'will only be updatable with a USB cable afterwards - this is a one-way ' +
         'upload. Rollback may rescue you: unless the image marks itself valid, ' +
-        'the bootloader reverts on the next reset.'
+        'the bootloader reverts on the next reset. The service is compiled ' +
+        'into the application, so it cannot be added to a .bin that is ' +
+        'already built: build that project with the desktop app, pointed at ' +
+        'its source folder with "Keep OTA in this project" checked, or run ' +
+        'add-ota against the project once so its own builds keep it.'
     );
   }
 

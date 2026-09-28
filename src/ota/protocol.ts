@@ -5,7 +5,7 @@
  * `bleota.py` in ESP32-Tools), which is the reference implementation, and from
  * the `notify_error()` call sites in the firmware's `main/ble_ota_main.c`. Both
  * sides must agree byte for byte, so the opcodes and the error table are
- * transcribed rather than reinvented. Kept in step with ESP32-Tools 1.4.5.
+ * transcribed rather than reinvented. Kept in step with ESP32-Tools 1.5.0.
  *
  * Deliberately free of React Native imports: everything here is testable in
  * plain node, which is the only way to check a protocol without a board.

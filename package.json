@@ -1,9 +1,10 @@
 {
   "name": "esp32-ota-mobile",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "main": "index.ts",
   "dependencies": {
     "expo": "~57.0.18",
+    "expo-build-properties": "~57.0.22",
     "expo-dev-client": "~57.0.16",
     "expo-file-system": "~57.0.6",
     "expo-font": "~57.0.4",
@@ -24,7 +25,7 @@
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
-    "test": "tsc -p tsconfig.test.json && node --test .test-build/tests/wire.test.js .test-build/tests/session.test.js .test-build/tests/config.test.js .test-build/tests/retry.test.js .test-build/web/tests/capabilities.test.js .test-build/web/tests/wifiParse.test.js",
+    "test": "tsc -p tsconfig.test.json && node --test .test-build/tests/wire.test.js .test-build/tests/session.test.js .test-build/tests/config.test.js .test-build/tests/retry.test.js .test-build/tests/watch.test.js .test-build/tests/endpoint.test.js .test-build/tests/boardList.test.js .test-build/web/tests/capabilities.test.js .test-build/web/tests/wifiParse.test.js",
     "typecheck": "tsc --noEmit && tsc -p web/tsconfig.json",
     "build:web": "node web/build.mjs",
     "serve:web": "node web/build.mjs --serve"

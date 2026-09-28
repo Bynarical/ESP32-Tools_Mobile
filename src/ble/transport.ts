@@ -15,23 +15,26 @@ import {
   BleErrorCode,
   BleManager,
   Device,
+  ScanMode,
   State,
   Subscription,
 } from 'react-native-ble-plx';
 
-import { fromBase64, toBase64 } from '../lib/bytes';
+import { fromBase64, toBase64, utf8Decode } from '../lib/bytes';
+import { probeEndpoint } from '../ota/endpoint';
 import {
   CFG_UUID,
   CONNECT_TIMEOUT_MS,
   CTRL_UUID,
   DATA_UUID,
-  DEFAULT_DEVICE_NAME,
   STAT_UUID,
   SVC_UUID,
+  WIFI_UUID,
   chunkForMtu,
 } from '../ota/protocol';
 import { type CfgIo, MissingCharacteristicError } from '../ota/configSession';
 import type { OtaIo } from '../ota/session';
+import type { ReadOutcome, WatchRadio, WifiRead } from '../ota/watch';
 
 /** Android grants at most 517; iOS negotiates its own and ignores the request. */
 const WANTED_MTU = 517;
@@ -41,14 +44,6 @@ let manager: BleManager | null = null;
 export function bleManager(): BleManager {
   if (!manager) manager = new BleManager();
   return manager;
-}
-
-export interface FoundBoard {
-  id: string;
-  name: string | null;
-  rssi: number | null;
-  /** Advertised the OTA service, or carries the expected name. */
-  isOtaBoard: boolean;
 }
 
 /**
@@ -84,48 +79,114 @@ export async function bluetoothState(): Promise<State> {
   return bleManager().state();
 }
 
+/** Why the adapter cannot scan, in words, for the line beside Refresh. */
+const ADAPTER_WORDS: Partial<Record<State, string>> = {
+  [State.PoweredOff]: 'Bluetooth is turned off',
+  [State.Unauthorized]: 'this app is not allowed to use Bluetooth',
+  [State.Unsupported]: 'this phone has no Bluetooth LE',
+  [State.Resetting]: 'Bluetooth is restarting',
+  [State.Unknown]: 'Bluetooth is still starting up',
+};
+
 /**
- * Scan until stopped, reporting each board once per RSSI change.
+ * The live board list's radio (src/ota/watch.ts): a scan that never stops, a
+ * quiet read of each board's WIFI characteristic, and a /ping from the phone.
  *
- * Deliberately unfiltered: matching on the service UUID alone misses a board
- * whose advertising packet truncated it, and matching on the name alone misses
- * a renamed board. The desktop app accepts either, so this does too.
+ * The scan is deliberately unfiltered: matching on the service UUID alone
+ * misses a board whose advertising packet truncated it, and matching on the
+ * name alone misses a renamed board. `advertRecord()` accepts either, as the
+ * desktop does. Low latency because the list is only watched while the app is
+ * in the foreground, and a board should appear within a couple of seconds;
+ * duplicates are allowed because a board still in range has to keep saying
+ * so, or it would be greyed out as gone quiet.
  */
-export function scanForBoards(
-  onFound: (board: FoundBoard) => void,
-  onError: (e: BleError) => void,
-  expectedName: string = DEFAULT_DEVICE_NAME
-): () => void {
-  const seen = new Map<string, string>();
+export const watchRadio: WatchRadio = {
+  async startScan(onAdvert, onError) {
+    const mgr = bleManager();
+    const state = await mgr.state();
+    if (state !== State.PoweredOn) throw new Error(ADAPTER_WORDS[state] ?? `Bluetooth is ${state}`);
+    // startDeviceScan replaces the native scan but not its JS listener, so a
+    // scan left running would keep a second listener alive.
+    await mgr.stopDeviceScan().catch(() => undefined);
+    await mgr.startDeviceScan(
+      null,
+      { allowDuplicates: true, scanMode: ScanMode.LowLatency },
+      (err, device) => {
+        if (err) {
+          onError(new Error(describeBleError(err).message));
+          return;
+        }
+        if (!device) return;
+        onAdvert({
+          id: device.id,
+          localName: device.localName,
+          name: device.name,
+          serviceUUIDs: device.serviceUUIDs,
+          rssi: device.rssi,
+        });
+      }
+    );
+  },
 
-  bleManager().startDeviceScan(null, { allowDuplicates: false }, (err, device) => {
-    if (err) {
-      onError(err);
-      return;
-    }
-    if (!device) return;
+  async stopScan() {
+    await bleManager().stopDeviceScan();
+  },
 
-    const name = device.name ?? device.localName ?? null;
-    const uuids = (device.serviceUUIDs ?? []).map((u) => u.toLowerCase());
-    const isOtaBoard =
-      uuids.includes(SVC_UUID.toLowerCase()) ||
-      (!!name && name === expectedName);
+  readWifi: readWifiStatus,
 
-    // Every advertisement carries a slightly different RSSI, so republishing on
-    // any change would spam the list several times a second.
-    const signature = `${name}|${isOtaBoard}`;
-    if (seen.get(device.id) === signature) return;
-    seen.set(device.id, signature);
+  probe: (host, port, timeoutMs, tries) =>
+    probeEndpoint(fetch, host, port, timeoutMs, tries),
+};
 
-    onFound({ id: device.id, name, rssi: device.rssi ?? null, isOtaBoard });
-  });
+/**
+ * One quiet read of the WIFI characteristic, for the live list.
+ *
+ * `read_wifi_status()` in the desktop's bleota.py: a short connect, one try,
+ * no narration - the watch asks again soon enough, and a board that has been
+ * switched off must not hold the radio for the 45 s an upload is allowed.
+ * ff04 is readable without encryption, so this never raises a pairing prompt.
+ * The timer is here as well as in the connect options because iOS does not
+ * honour a connection timeout.
+ *
+ * Once cancelled, this read never touches the connection again: the
+ * operation that cancelled it may already be connecting to the same board,
+ * and a late disconnect from here would cut that link instead.
+ */
+function readWifiStatus(deviceId: string, timeoutMs: number): WifiRead {
+  const mgr = bleManager();
+  let cancelled = false;
+  const drop = () => mgr.cancelDeviceConnection(deviceId).then(() => undefined, () => undefined);
+  const timer = setTimeout(() => {
+    if (!cancelled) void drop();
+  }, timeoutMs + 1_000);
 
-  return () => {
+  const result = (async (): Promise<ReadOutcome> => {
     try {
-      bleManager().stopDeviceScan();
-    } catch {
-      // Already stopped, or the adapter went away - nothing to undo.
+      const device = await mgr.connectToDevice(deviceId, { timeout: timeoutMs });
+      try {
+        await device.discoverAllServicesAndCharacteristics();
+        const c = await device.readCharacteristicForService(SVC_UUID, WIFI_UUID);
+        const raw = c.value ? fromBase64(c.value) : new Uint8Array();
+        return { kind: 'status', value: utf8Decode(raw).trim() };
+      } finally {
+        if (!cancelled) await drop();
+      }
+    } catch (e) {
+      if (isNotFound(e)) return { kind: 'unsupported' };
+      return { kind: 'error', reason: describeBleError(e).message };
+    } finally {
+      clearTimeout(timer);
     }
+  })();
+
+  return {
+    result,
+    cancel: async () => {
+      if (cancelled) return;
+      cancelled = true;
+      clearTimeout(timer);
+      await drop();
+    },
   };
 }
 
@@ -179,11 +240,15 @@ const NOT_FOUND_CODES: number[] = [
   BleErrorCode.CharacteristicsNotDiscovered,
 ];
 
-function asCfgError(e: unknown): unknown {
+function isNotFound(e: unknown): boolean {
   const code = (e as Partial<BleError> | null)?.errorCode;
   const text = (e instanceof Error ? e.message : String(e)).toLowerCase();
-  if ((code !== undefined && NOT_FOUND_CODES.includes(code)) ||
-      text.includes('not found')) {
+  return (code !== undefined && NOT_FOUND_CODES.includes(code)) ||
+    text.includes('not found');
+}
+
+function asCfgError(e: unknown): unknown {
+  if (isNotFound(e)) {
     return new MissingCharacteristicError(
       'the board has no settings characteristic'
     );
@@ -197,7 +262,7 @@ export class BoardLink implements OtaIo, CfgIo {
 
   private constructor(
     private readonly device: Device,
-    private readonly subscription: Subscription,
+    private readonly subscriptions: Subscription[],
     mtu: number
   ) {
     this.chunkSize = chunkForMtu(mtu);
@@ -229,11 +294,14 @@ export class BoardLink implements OtaIo, CfgIo {
       }
     }
 
-    device.onDisconnected((_err, d) => {
+    // Removed again in close(): the listener is per device, not per
+    // connection, so one left behind would fire for every later connection to
+    // this board - the live list's background reads included.
+    const dropped = device.onDisconnected((_err, d) => {
       onDisconnect?.(d?.id ?? null);
     });
 
-    const subscription = device.monitorCharacteristicForService(
+    const status = device.monitorCharacteristicForService(
       SVC_UUID,
       STAT_UUID,
       (err, characteristic) => {
@@ -242,7 +310,7 @@ export class BoardLink implements OtaIo, CfgIo {
       }
     );
 
-    return new BoardLink(device, subscription, mtu);
+    return new BoardLink(device, [dropped, status], mtu);
   }
 
   async writeCtrl(bytes: Uint8Array): Promise<void> {
@@ -305,10 +373,12 @@ export class BoardLink implements OtaIo, CfgIo {
   }
 
   async close(): Promise<void> {
-    try {
-      this.subscription.remove();
-    } catch {
-      // Already removed with the connection.
+    for (const sub of this.subscriptions) {
+      try {
+        sub.remove();
+      } catch {
+        // Already removed with the connection.
+      }
     }
     try {
       await this.device.cancelConnection();

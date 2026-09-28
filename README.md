@@ -17,17 +17,67 @@ in any browser, so on iPhone the web version is Wi-Fi only; its README has the
 full matrix of what works where.
 
 > **Status: not yet run on a device.** The protocol, the image inspector, the
-> transfer state machine, the settings path and the retry policy are
-> unit-tested (86 tests) and the whole app type-checks against the real library
-> types, but nobody has installed this on a phone or pointed it at a board. See
-> [Building](#building) — this machine has no Android SDK.
+> transfer state machine, the settings path, the retry policy and the live
+> board list are unit-tested (118 tests) and the whole app type-checks against
+> the real library types, but nobody has installed this on a phone or pointed
+> it at a board. See [Building](#building) — this machine has no Android SDK.
 
-**In step with ESP32 Tools 1.4.5.** The wire protocol, the error table and the
-decisions around it are transcribed from the desktop app's backend and updated
-with it: signature verification is off by default there, so an unsigned image
-is the normal case here too; a link that fails is tried again, twice, as the
-daemon does; settings ride ahead of an upload and are deferred when the board's
-firmware is too old to take them; and the log is for one opening of the app.
+**In step with ESP32 Tools 1.5.0** (and WiFi Setup 2.3.0, which follows it).
+The wire protocol, the error table and the decisions around it are transcribed
+from the desktop app's backend and updated with it: the board list keeps itself
+current and says where each board is on the network; signature verification is
+off by default there, so an unsigned image is the normal case here too; a link
+that fails is tried again, twice, as the daemon does; settings ride ahead of an
+upload and are deferred when the board's firmware is too old to take them; and
+the log is for one opening of the app.
+
+## The board list
+
+There is no Scan button. The list keeps itself current for as long as the app
+is on screen — `src/ota/watch.ts`, transcribed from the desktop's
+`backend/otad/watch.py` — with three things running side by side:
+
+- **A scanner that never stops**, so a board appears a second or two after it
+  powers on. One that goes quiet is greyed out after 15 s ("not heard for
+  17 s") and dropped after a minute, unless it is the selected board.
+- **A read of each board's WIFI characteristic** (`ff04`) over Bluetooth, on a
+  schedule set by what the board last said: every 5 s while it is joining a
+  network, every 30 s with no network, every 2 minutes once its address
+  answers — and at once when it stops answering, in case it moved. `ff04` is
+  readable without encryption, so these reads never raise a pairing prompt.
+- **A GET /ping to every address a board reports**, every 5 s, from the phone.
+  "ready:192.168.0.127:80" is the board's account of its own side of the
+  network; whether *this phone* can get there — same Wi-Fi, not a guest network,
+  not on mobile data — is a separate fact, so it is measured rather than taken
+  on the board's word. One lost ping does not flip a row; two in a row do.
+
+Each row leads with what matters: the board's IP address and firmware
+(`192.168.0.127:80 · ble_ota_c3 v1.0.7`), or where it has got to
+(`joining "Home" - no IP yet`, `no Wi-Fi set - Bluetooth only`,
+`10.69.182.95:8080 · not reachable from this phone`). The selected board also
+says when the phone last checked it. **Refresh** asks every board again at
+once and locks nothing.
+
+When the list has heard exactly one board for 3.5 s, that board is picked for
+you. Not sooner: boards are heard one at a time, so the first one is always
+"the only board" for a moment, and picking it then would pick at random on a
+bench of four. A tap always wins, and a pick is never replaced.
+
+The log gets a line only when a board's state changes — it joins its network,
+moves to a new address, or stops answering. The same answer every few seconds
+is not news.
+
+**Anything that needs the radio takes it.** An upload, a settings write or a
+settings read goes through `Watch.exclusive()`: the scanner stops and a
+background read in flight is abandoned rather than waited for, so the operation
+runs exactly as it did before the list existed. Afterwards the list resumes, and
+asks the board again once it has had time to reboot — 10 s after an upload, 6 s
+after a settings write. The desktop measured a `ff04` read with the scanner
+running at 1.6–4.2 s to connect, the same as without it.
+
+The list listens only while the app is in the foreground. A background scan is
+throttled by the OS anyway, and costs battery for a list nobody is looking at;
+an upload still running when you switch away keeps going.
 
 ## Why React Native, and not a web app
 
@@ -53,7 +103,7 @@ Service `0000ff00-8a3e-4b2c-9d1f-6e5a4c3b2a10`, five characteristics on it:
 | `…ff01` CTRL | `START` + length, `END`, `ABORT` — always written with a response |
 | `…ff02` DATA | firmware chunks, written *without* response in fast mode |
 | `…ff03` STAT | notifications: READY, PROGRESS, DONE, ERROR |
-| `…ff04` WIFI | the board's IP, for the desktop app's Wi-Fi transport |
+| `…ff04` WIFI | the board's network status and IP — read, unencrypted, by the board list |
 | `…ff05` CFG | name and Wi-Fi credentials — read, and written with a response |
 
 A transfer is: write `START` with the total length, wait for READY, stream the
@@ -155,8 +205,15 @@ src/ota/config.ts        the settings TLV, and what may
                          go in it                           (pure)
 src/ota/session.ts       the transfer state machine         (pure, over an interface)
 src/ota/configSession.ts the settings write                 (pure, over an interface)
+src/ota/advert.ts        which advertisements are boards    (pure)
+src/ota/endpoint.ts      ff04's status, and a /ping check
+                         of the address it gives            (pure, fetch passed in)
+src/ota/watch.ts         the live board list: schedule,
+                         scanner, radio handover            (pure, over an interface)
+src/ota/boardList.ts     what the rows and the log say      (pure)
 src/ota/firmwareFile.ts  picking and reading a .bin         (expo-file-system)
-src/ble/transport.ts     react-native-ble-plx adapter       (native)
+src/ble/transport.ts     react-native-ble-plx adapter,
+                         and the list's radio               (native)
 App.tsx                  the one screen
 assets/fonts/            Pretendard, embedded at build time
 ```
@@ -177,7 +234,7 @@ wire protocol and the flow control — testable in plain node with a fake board.
 ## Testing
 
 ```bash
-npm test        # 86 tests, all front ends
+npm test        # 118 tests, all front ends
 npm run typecheck
 ```
 
@@ -203,6 +260,17 @@ timeout expired. On a phone that is half a minute of "Erasing" before being told
 the board has no OTA partition. Racing each wait against the failure gate cut
 the suite to 0.3 s, and there is a regression test asserting a rejected START
 returns in under two seconds.
+
+The board list is tested the way the desktop tests its own (`tools/watch-check.py`,
+whose checks are ported one for one): the schedule with a fake clock — who is
+asked, when, how failed reads back off, why one lost ping is not a lost board,
+a late answer from an address the board has since left — and the radio with a
+fake one, for the property that matters most: an upload that needs the radio
+gets it at once, not after a background read has finished taking its time. The
+`/ping` check runs against real HTTP servers on the test machine, one for each
+thing it has to tell apart: the OTA firmware, one from before `/ping`, a
+project's page server that answers every path with HTTP 200, and an address
+where nothing answers at all.
 
 ## Building
 
@@ -252,6 +320,14 @@ Handled at two levels, and they have to agree:
 The generated manifest was checked against this — it is easy to write runtime
 requests for a permission the manifest never declared, and the failure looks
 like a Bluetooth bug.
+
+The board list's `/ping` is plain HTTP to a LAN address — the firmware has no
+certificate — and Android refuses cleartext traffic from release builds by
+default, so every ping would fail as "not reachable" with nothing on the air.
+`expo-build-properties` sets `usesCleartextTraffic` for that (checked with
+`npx expo config --type introspect`). On iOS, `NSAllowsLocalNetworking` does the
+same for App Transport Security, and `NSLocalNetworkUsageDescription` is the
+text of the local-network prompt iOS 14+ shows before the first ping.
 
 ## Known risks
 

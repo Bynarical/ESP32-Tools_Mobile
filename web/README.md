@@ -160,7 +160,7 @@ for doing it.
 
 | | Mobile | Web |
 |---|---|---|
-| Finding a board | a live scan you can watch | the browser's own chooser — a page may not enumerate devices |
+| Finding a board | a live list that keeps itself current, with each board's Wi-Fi address read over Bluetooth and checked from the phone | the browser's own chooser — a page may not enumerate devices, so there is no list to keep live |
 | Pairing | Android bonds automatically on the first encrypted write | no pairing API at all; on desktop the board must be paired in the OS first |
 | Write size | from the negotiated MTU | nothing exposes the MTU, so it starts at 512 and halves on the first over-long write |
 | Transports | Bluetooth | Bluetooth **and** Wi-Fi |
@@ -190,7 +190,8 @@ web/sw.js                    offline shell, network-first
 web/src/capabilities.ts      what works here, and why not      (pure, tested)
 web/src/env.ts               the only reader of live globals
 web/src/files.ts             <input type=file> -> inspected image
-web/src/transport/wifiParse.ts  /ping parsing, addresses       (pure, tested)
+web/src/transport/wifiParse.ts  addresses, and /ping parsing
+                             from ../src/ota/endpoint.ts     (pure, tested)
 web/src/transport/wifi.ts    POST /ota, progress, reboot watch
 web/src/transport/webble.ts  OtaIo + CfgIo over Web Bluetooth
 web/src/main.ts              the one screen
@@ -199,13 +200,13 @@ web/build.mjs                esbuild: bundle, watch, serve
 
 `capabilities.ts` and `wifiParse.ts` have no DOM imports, which is what lets
 them run under `node --test` beside the rest of the pure modules — the same
-boundary the mobile app draws at `firmwareFile.ts`. They are covered by 18 of
-the suite's 86 tests.
+boundary the mobile app draws at `firmwareFile.ts`. They are covered by 20 of
+the suite's 118 tests.
 
 ## Testing
 
 ```bash
-npm test          # 86 tests, all front ends
+npm test          # 118 tests, all front ends
 npm run typecheck # the mobile app and the web app, separately
 ```
 

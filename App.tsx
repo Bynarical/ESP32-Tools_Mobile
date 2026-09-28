@@ -4,10 +4,11 @@
  *
  * The protocol lives in src/ota/; this file is only presentation and wiring, so
  * that the part which can be wrong in a way you cannot see is the part that is
- * unit-tested. The wiring follows the desktop app's daemon (ESP32-Tools 1.4.5):
- * settings first when asked for, deferred when the firmware is too old to take
- * them, the transfer tried again when the link fails, and a verdict from the
- * board taken as final.
+ * unit-tested. The wiring follows the desktop app's daemon (ESP32-Tools 1.5.0):
+ * a board list that keeps itself current and gives the radio up to whatever
+ * needs it, settings first when asked for, deferred when the firmware is too
+ * old to take them, the transfer tried again when the link fails, and a
+ * verdict from the board taken as final.
  */
 import { StatusBar } from 'expo-status-bar';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -27,14 +28,26 @@ import {
 
 import {
   BoardLink,
-  FoundBoard,
+  bleManager,
   bluetoothState,
   describeBleError,
   requestBlePermissions,
-  scanForBoards,
   waitForBoard,
+  watchRadio,
 } from './src/ble/transport';
 import { formatBytes, utf8Length } from './src/lib/bytes';
+import {
+  ListedBoard,
+  WifiCaps,
+  applyReport,
+  checkedLine,
+  isListed,
+  isPresent,
+  lonePick,
+  newsFor,
+  rowSubtitle,
+  watchLine,
+} from './src/ota/boardList';
 import {
   BoardConfig,
   CFG_LIMITS,
@@ -58,6 +71,13 @@ import { LoadedFirmware, pickFirmware } from './src/ota/firmwareFile';
 import { summarize } from './src/ota/image';
 import { describeAttempt, retrying } from './src/ota/retry';
 import { OtaOutcome, OtaSession, Phase, Progress } from './src/ota/session';
+import {
+  SETTLE_AFTER_SETTINGS_MS,
+  SETTLE_AFTER_UPLOAD_MS,
+  Watch,
+  WatchEvent,
+  WatchState,
+} from './src/ota/watch';
 
 const C = {
   bg: '#0d0f14',
@@ -78,6 +98,23 @@ type AddLog = (msg: string, level?: LogLine['level']) => void;
 
 /** How many lines the log keeps. Enough for a whole upload with retries. */
 const LOG_LINES = 200;
+
+/** How often presence is re-judged, so a board that goes quiet is shown so. */
+const PRESENCE_TICK_MS = 2_000;
+
+/**
+ * The live board list, one for the app. Created on first use rather than at
+ * import so nothing touches Bluetooth before the screen asks for it.
+ */
+let watch: Watch | null = null;
+let onWatchEvent: (ev: WatchEvent) => void = () => {};
+
+function liveWatch(): Watch {
+  if (!watch) watch = new Watch(watchRadio, (ev) => onWatchEvent(ev));
+  return watch;
+}
+
+const wantName = (typed: string): string => typed.trim() || DEFAULT_DEVICE_NAME;
 
 const PHASE_TEXT: Record<Phase, string> = {
   idle: 'Idle',
@@ -276,8 +313,20 @@ const worthAnotherGo = (o: UploadStep): boolean =>
 
 export default function App() {
   const [btState, setBtState] = useState<string>('unknown');
-  const [scanning, setScanning] = useState(false);
-  const [boards, setBoards] = useState<FoundBoard[]>([]);
+  // The live list. What the watch reports is kept in refs - it arrives every
+  // few seconds per board and is read by the watch's own callback - and a
+  // counter bump repaints. `now` moves on a timer so a board that goes quiet
+  // is shown as quiet even when nothing else happens.
+  const devicesRef = useRef(new Map<string, ListedBoard>());
+  const wifiRef = useRef(new Map<string, WifiCaps>());
+  const newsRef = useRef(new Map<string, { key?: string; where?: string }>());
+  const [, setVersion] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
+  const [watchState, setWatchState] = useState<WatchState | null>(null);
+  const [watchError, setWatchError] = useState<string | null>(null);
+  const watchStateRef = useRef<WatchState | null>(null);
+  // When the watch last started listening afresh - see FIRST_LISTEN_MS.
+  const watchSinceRef = useRef(0);
   const [selected, setSelected] = useState<string | null>(null);
   const [firmware, setFirmware] = useState<LoadedFirmware | null>(null);
   const [busy, setBusy] = useState(false);
@@ -305,10 +354,10 @@ export default function App() {
   const [stored, setStored] = useState<StoredConfig | null>(null);
   const [sendCfg, setSendCfg] = useState(false);
 
-  const stopScanRef = useRef<null | (() => void)>(null);
   const sessionRef = useRef<OtaSession | null>(null);
   const busyRef = useRef(false);
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const cfgNameRef = useRef('');
 
   const addLog = useCallback((msg: string, level: LogLine['level'] = 'info') => {
     setLog((prev) => [...prev.slice(-(LOG_LINES - 1)), { msg, level }]);
@@ -318,86 +367,144 @@ export default function App() {
     busyRef.current = busy;
   }, [busy]);
 
+  // A board renamed from this screen no longer answers to the default, so the
+  // name in the field is what a board is recognised by when its packet lacks
+  // the OTA service.
   useEffect(() => {
-    bluetoothState()
-      .then((s) => setBtState(String(s)))
-      .catch(() => setBtState('unavailable'));
-    // Coming back to the app is a new session for the log - unless something
-    // is still running, whose lines are exactly what a person came back for.
-    const sub = AppState.addEventListener('change', (next) => {
-      const prev = appStateRef.current;
-      appStateRef.current = next;
-      if (prev === 'background' && next === 'active' && !busyRef.current) {
-        setLog([]);
-      }
-    });
-    return () => {
-      sub.remove();
-      stopScanRef.current?.();
-    };
-  }, []);
+    cfgNameRef.current = cfgName;
+    liveWatch().setWant(wantName(cfgName));
+  }, [cfgName]);
 
-  const startScan = useCallback(async () => {
-    setResult(null);
+  /*
+   * What the watch reports. The same facts a first-hand check would give, but
+   * quiet: a log line only when a board's state changes - one that joins its
+   * network, moves, or stops answering is news; the same answer again is not.
+   * Nothing here asks the person to do anything; the watch asks again itself.
+   * Declared before the effect that starts the watch, so it is in place first.
+   */
+  useEffect(() => {
+    onWatchEvent = (ev: WatchEvent) => handleWatchEvent(ev);
+    return () => {
+      onWatchEvent = () => {};
+    };
+  });
+
+  const handleWatchEvent = (ev: WatchEvent) => {
+    if (ev.type === 'device') {
+      const { id, name, rssi, match } = ev.rec;
+      devicesRef.current.set(id, { id, name, rssi, match, seenAt: Date.now() });
+    } else if (ev.type === 'wifi') {
+      const r = ev.report;
+      wifiRef.current.set(r.id, applyReport(wifiRef.current.get(r.id), r, Date.now()));
+      const entry = newsRef.current.get(r.id) ?? {};
+      newsRef.current.set(r.id, entry);
+      const who = devicesRef.current.get(r.id)?.name || r.id;
+      const news = newsFor(who, r, entry.where);
+      if (news && news.key !== entry.key) {
+        entry.key = news.key;
+        addLog(news.text, news.level);
+      }
+      if (news?.where) entry.where = news.where;
+    } else {
+      const before = watchStateRef.current;
+      watchStateRef.current = ev.state;
+      if (ev.state === 'on' && (before === null || before === 'off' || before === 'error')) {
+        watchSinceRef.current = Date.now(); // listening afresh
+      }
+      if (ev.state === 'error' && before !== 'error') {
+        addLog(
+          `live board list stopped: ${ev.error ?? 'Bluetooth unavailable'} - it ` +
+            'retries every few seconds',
+          'warn'
+        );
+      } else if (ev.state === 'on' && before === 'error') {
+        addLog('live board list running again');
+      }
+      setWatchState(ev.state);
+      setWatchError(ev.error);
+    }
+    setVersion((v) => v + 1);
+  };
+
+  /**
+   * Start the live list: permissions first, then the watch, which keeps
+   * trying by itself while Bluetooth is off. Called on launch, on return from
+   * the background, and by Refresh when the list is not running.
+   */
+  const startLive = useCallback(async (): Promise<void> => {
     const perms = await requestBlePermissions();
     if (!perms.granted) {
       setResult({
         ok: false,
-        message: 'Bluetooth permission was denied.',
+        message: 'Bluetooth permission was denied, so no board can be found.',
         hint:
-          'Grant "Nearby devices" for this app in Android settings, then scan ' +
-          'again.',
+          'Grant "Nearby devices" for this app in Android settings, then press ' +
+          'Refresh.',
       });
       return;
     }
+    setResult((r) => (r && !r.ok && r.message.startsWith('Bluetooth permission') ? null : r));
+    bluetoothState()
+      .then((st) => setBtState(String(st)))
+      .catch(() => setBtState('unavailable'));
+    liveWatch().start(wantName(cfgNameRef.current));
+  }, []);
 
-    const state = String(await bluetoothState());
-    setBtState(state);
-    if (state !== 'PoweredOn') {
-      setResult({ ok: false, message: `Bluetooth is ${state}.`, hint: 'Turn Bluetooth on.' });
-      return;
-    }
+  useEffect(() => {
+    void startLive();
+    const tick = setInterval(() => setNow(Date.now()), PRESENCE_TICK_MS);
+    // Turning Bluetooth on is the usual cure for "Bluetooth unavailable", so
+    // the list tries again at once rather than at its next retry.
+    const bt = bleManager().onStateChange((st) => {
+      setBtState(String(st));
+      if (String(st) === 'PoweredOn') liveWatch().refresh();
+    }, false);
+    // Coming back to the app is a new session for the log - unless something
+    // is still running, whose lines are exactly what a person came back for.
+    // The list listens only while the app is on screen: a background scan is
+    // throttled by the OS anyway, and costs battery for a list nobody sees.
+    const sub = AppState.addEventListener('change', (next) => {
+      const prev = appStateRef.current;
+      appStateRef.current = next;
+      if (prev === 'background' && next === 'active') {
+        if (!busyRef.current) setLog([]);
+        void startLive();
+      } else if (next === 'background' && !busyRef.current) {
+        void liveWatch().stop();
+      }
+    });
+    return () => {
+      clearInterval(tick);
+      bt.remove();
+      sub.remove();
+      void liveWatch().stop();
+    };
+  }, [startLive]);
 
-    setBoards([]);
-    setScanning(true);
-    addLog('scanning for boards…');
+  // An operation that was still running when the app went to the background
+  // kept the list alive; once it is done, the list stops until the app is back.
+  useEffect(() => {
+    if (!busy && appStateRef.current === 'background') void liveWatch().stop();
+  }, [busy]);
 
-    stopScanRef.current = scanForBoards(
-      (board) => {
-        setBoards((prev) => {
-          const next = prev.filter((b) => b.id !== board.id).concat(board);
-          // OTA boards first, then by signal strength.
-          next.sort(
-            (a, b) =>
-              Number(b.isOtaBoard) - Number(a.isOtaBoard) ||
-              (b.rssi ?? -999) - (a.rssi ?? -999)
-          );
-          return next;
-        });
-        if (board.isOtaBoard) {
-          setSelected((cur) => cur ?? board.id);
-        }
-      },
-      (err) => {
-        const { message, hint } = describeBleError(err);
-        addLog(message, 'error');
-        setResult({ ok: false, message, hint });
-        setScanning(false);
-      },
-      // A board renamed from this screen no longer answers to the default, so
-      // the name in the field is what the scan marks as an OTA board.
-      cfgName.trim() || undefined
+  const refresh = useCallback(() => {
+    if (!liveWatch().on) void startLive();
+    else liveWatch().refresh();
+  }, [startLive]);
+
+  // Pick the obvious board when nothing is picked yet: the only one in range,
+  // once the list has listened long enough for "only" to mean something.
+  const live = watchState === 'on' || watchState === 'paused';
+  useEffect(() => {
+    if (busy || selected || !live) return;
+    const pick = lonePick(
+      [...devicesRef.current.values()],
+      Date.now(),
+      Date.now() - watchSinceRef.current,
+      selected
     );
-
-    // BLE scanning is expensive; ten seconds is plenty to find a board on a
-    // bench and leaves the radio alone afterwards.
-    setTimeout(() => {
-      stopScanRef.current?.();
-      stopScanRef.current = null;
-      setScanning(false);
-      addLog('scan finished');
-    }, 10_000);
-  }, [addLog, cfgName]);
+    if (pick) setSelected(pick);
+  });
 
   const choose = useCallback(async () => {
     try {
@@ -422,21 +529,15 @@ export default function App() {
     [cfgName, cfgSsid, cfgPass]
   );
 
-  const stopScanning = useCallback(() => {
-    stopScanRef.current?.();
-    stopScanRef.current = null;
-    setScanning(false);
-  }, []);
-
   const readSettings = useCallback(async () => {
     if (!selected) return;
-    stopScanning();
     setBusy(true);
     setResult(null);
     try {
       addLog('reading the board settings…');
-      const outcome = await withConfigSession(selected, addLog, setStored, (c) =>
-        c.read()
+      // The live list gives the radio up for the read, and resumes after.
+      const outcome = await liveWatch().exclusive(() =>
+        withConfigSession(selected, addLog, setStored, (c) => c.read())
       );
       if (!outcome.ok) {
         setResult({
@@ -452,7 +553,7 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  }, [addLog, selected, stopScanning]);
+  }, [addLog, selected]);
 
   /**
    * Change a running board's settings with no cable.
@@ -468,7 +569,7 @@ export default function App() {
         ok: false,
         message: 'No board selected.',
         hint:
-          'Press Scan and pick the board first. This goes over the air, so ' +
+          'Pick the board in the list first. This goes over the air, so ' +
           'the board has to be running the OTA firmware already - a blank ' +
           'chip is provisioned over USB with the desktop app.',
       });
@@ -508,17 +609,14 @@ export default function App() {
       return;
     }
 
-    stopScanning();
     setBusy(true);
     setResult(null);
     try {
       addLog('connecting…');
-      const outcome = await writeSettingsWithRetries(
-        selected,
-        cfgPending,
-        true,
-        addLog,
-        setStored
+      // The board restarts, so the list asks it again once it is back up.
+      const outcome = await liveWatch().exclusive(
+        () => writeSettingsWithRetries(selected, cfgPending, true, addLog, setStored),
+        { id: selected, settleMs: SETTLE_AFTER_SETTINGS_MS }
       );
       if (outcome.ok) {
         // The fields stay as they were typed. Clearing the password while the
@@ -531,10 +629,13 @@ export default function App() {
           ok: true,
           message: 'Settings written. The board is restarting to apply them.',
           hint:
-            'Give it a few seconds, then press Scan' +
-            (cfgPending.name ? ` - it will advertise as "${cfgPending.name}"` : '') +
-            (cfgPending.ssid ? `, joining "${cfgPending.ssid}"` : '') +
-            '.',
+            'It takes a few seconds' +
+            (cfgPending.name ? `, and it comes back as "${cfgPending.name}"` : '') +
+            '.' +
+            (cfgPending.ssid
+              ? ` Its row in the board list shows it joining "${cfgPending.ssid}", ` +
+                'then its IP address once it has one - that updates by itself.'
+              : ' Its row in the board list updates by itself.'),
         });
       } else {
         setResult({
@@ -550,7 +651,7 @@ export default function App() {
     } finally {
       setBusy(false);
     }
-  }, [addLog, cfgPending, selected, stopScanning, stored]);
+  }, [addLog, cfgPending, selected, stored]);
 
   const upload = useCallback(async () => {
     if (!selected || !firmware) return;
@@ -564,7 +665,6 @@ export default function App() {
       return;
     }
 
-    stopScanning();
     setBusy(true);
     setUploading(true);
     setResult(null);
@@ -675,7 +775,10 @@ export default function App() {
       }
     };
 
-    try {
+    // From the first connect to the deferred settings write, the upload has the
+    // radio to itself: the live list stops listening and drops any background
+    // read, and asks the board again once it has had time to reboot.
+    const run = async (): Promise<void> => {
       // The desktop backend's policy: a link failure gets two more tries, two
       // seconds apart - the board keeps its current firmware until END is
       // accepted, so starting over is safe. A verdict about the image, or a
@@ -741,6 +844,10 @@ export default function App() {
         message: 'Upload accepted. The board is rebooting into the new image.',
         hint: outcome.hint,
       });
+    };
+
+    try {
+      await liveWatch().exclusive(run, { id: selected, settleMs: SETTLE_AFTER_UPLOAD_MS });
     } catch (e) {
       const { message, hint } = describeBleError(e);
       addLog(message, 'error');
@@ -753,7 +860,25 @@ export default function App() {
       setPhase('idle');
       setPhaseText('');
     }
-  }, [addLog, armed, cfgPending, firmware, selected, sendCfg, stopScanning]);
+  }, [addLog, armed, cfgPending, firmware, selected, sendCfg]);
+
+  // The rows, in the order boards were first heard, so a row does not jump
+  // about as signal strength wanders. The selected board also says when this
+  // phone last checked its address.
+  const devices = [...devicesRef.current.values()];
+  const inRange = devices.filter((b) => b.match && isPresent(b, now)).length;
+  const rows = devices
+    .filter((b) => isListed(b, now, selected))
+    .map((board) => {
+      const caps = wifiRef.current.get(board.id);
+      const { text, quiet } = rowSubtitle(board, caps, live, now);
+      return {
+        board,
+        sub: text,
+        quiet,
+        detail: board.id === selected ? checkedLine(caps) : null,
+      };
+    });
 
   const pct = progress ? Math.round((progress.sent / progress.total) * 100) : 0;
   const canUpload = !!selected && !!firmware && !busy;
@@ -777,37 +902,45 @@ export default function App() {
 
         {/* ------------------------------------------------------- board */}
         <View style={s.card}>
-          <Text style={s.h2}>1 · Board</Text>
-          <Pressable
-            style={[s.btn, scanning && s.btnDisabled]}
-            disabled={scanning || busy}
-            onPress={startScan}
-          >
-            <Text style={s.btnText}>{scanning ? 'Scanning…' : 'Scan'}</Text>
-          </Pressable>
+          <View style={s.cardHead}>
+            <Text style={s.h2}>1 · Board</Text>
+            {/* Asks every board again now and locks nothing - the list keeps
+                itself current without it. */}
+            <Pressable style={s.btnSmall} onPress={refresh}>
+              <Text style={s.btnSmallText}>Refresh</Text>
+            </Pressable>
+          </View>
+          <View style={s.liveRow}>
+            <View style={[s.liveDot, watchState === 'on' && s.liveDotOn,
+              watchState === 'error' && s.liveDotErr]} />
+            <Text style={s.liveText}>
+              {watchLine(watchState, inRange) || 'not listening'}
+              {watchState === 'error' && watchError ? ` - ${watchError}` : ''}
+            </Text>
+          </View>
 
-          {boards.length === 0 ? (
+          {rows.length === 0 ? (
             <Text style={s.empty}>
-              {scanning ? 'Looking for boards…' : 'No boards yet. Press Scan.'}
+              {live
+                ? 'Looking for boards… a powered board shows up here within seconds.'
+                : 'Nothing found yet. Press Refresh.'}
             </Text>
           ) : (
-            boards.map((b) => (
+            rows.map(({ board: b, sub, quiet, detail }) => (
               <Pressable
                 key={b.id}
-                style={[s.row, selected === b.id && s.rowSelected]}
+                style={[s.row, selected === b.id && s.rowSelected, quiet && s.rowQuiet]}
                 onPress={() => setSelected(b.id)}
                 disabled={busy}
               >
                 <View style={s.rowMain}>
-                  <Text style={s.rowTitle}>
-                    {b.name ?? '(unnamed)'}
-                    {b.isOtaBoard ? '  ✓ OTA' : ''}
-                  </Text>
-                  <Text style={s.rowSub}>
-                    {b.id}
-                    {b.rssi != null ? `   ${b.rssi} dBm` : ''}
-                  </Text>
+                  <Text style={s.rowTitle}>{b.name || '(unnamed)'}</Text>
+                  <Text style={s.rowSub}>{sub}</Text>
+                  {detail ? <Text style={s.rowDetail}>{detail}</Text> : null}
                 </View>
+                {!quiet && b.rssi != null ? (
+                  <Text style={s.rowRssi}>{b.rssi} dBm</Text>
+                ) : null}
               </Pressable>
             ))
           )}
@@ -877,7 +1010,7 @@ export default function App() {
 
           <Text style={s.pairNote}>
             {!selected
-              ? 'Scan and pick a board first - this goes over the air, so the board has to be running the OTA firmware already.'
+              ? 'Pick a board in the list first - this goes over the air, so the board has to be running the OTA firmware already.'
               : !cfgPending
               ? 'Fill in a name or a network above to enable the write.'
               : 'The board stores them and restarts to apply them, which takes a few seconds.'}
@@ -1143,9 +1276,20 @@ const s = StyleSheet.create({
     padding: 11,
   },
   rowSelected: { borderColor: C.accent },
+  // Gone quiet: still listed for a while, but visibly not answering.
+  rowQuiet: { opacity: 0.5 },
   rowMain: { flex: 1 },
   rowTitle: { color: C.text, fontFamily: FONT, fontSize: 14, fontWeight: '600' },
-  rowSub: { color: C.dim, fontFamily: FONT, fontSize: 11, marginTop: 2 },
+  rowSub: { color: C.muted, fontFamily: FONT, fontSize: 12, marginTop: 2 },
+  rowDetail: { color: C.dim, fontFamily: FONT, fontSize: 11, lineHeight: 15, marginTop: 3 },
+  rowRssi: { color: C.dim, fontFamily: FONT, fontSize: 11, marginLeft: 8 },
+
+  cardHead: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  liveRow: { flexDirection: 'row', alignItems: 'center', gap: 7 },
+  liveDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: C.dim },
+  liveDotOn: { backgroundColor: C.ok },
+  liveDotErr: { backgroundColor: C.err },
+  liveText: { color: C.muted, fontFamily: FONT, fontSize: 12, flex: 1 },
 
   fwName: { color: C.text, fontFamily: FONT, fontSize: 14, fontWeight: '600' },
   fwMeta: { color: C.muted, fontFamily: FONT, fontSize: 12 },
