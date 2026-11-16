@@ -104,6 +104,24 @@ test('boards without an address yet', () => {
   assert.equal(s.get(B)!.httpNext, null, 'and it is not pinged any more');
 });
 
+const SET_ONLY = status('ready:192.168.0.140:0');
+
+test('a board that runs Bluetooth settings only', () => {
+  const s = new Schedule();
+  s.heard(B, 0);
+  s.readDone(B, SET_ONLY, 0);
+  assert.equal(s.get(B)!.host, null, 'its address is no endpoint');
+  assert.deepEqual(s.httpDue(100_000), [], 'there is nothing at it to ping');
+  assert.equal(s.get(B)!.readNext, IDLE_RECHECK_MS, 'and it is asked again in IDLE_RECHECK');
+
+  const t = new Schedule();
+  t.heard(B, 0);
+  t.readDone(B, READY, 0);
+  assert.equal(t.readDone(B, SET_ONLY, 1_000), true,
+    'an OTA board reflashed with settings only is a change');
+  assert.deepEqual(t.httpDue(100_000), [], 'and is not pinged any more');
+});
+
 test('reads that fail, and firmware that cannot answer', () => {
   const s = new Schedule();
   s.heard(A, 0);
@@ -249,6 +267,26 @@ test('an address is reported, then checked from here', async () => {
   assert.deepEqual(r.probes.slice(0, 1), ['192.168.0.127:80'], 'then pinged');
   assert.equal(wifi[1].verified, true, 'and the verdict follows');
   assert.equal(wifi[1].project, 'ble_ota_c3', 'with what /ping said');
+});
+
+test('a settings-only board is reported with its status, and never probed', async () => {
+  const { r, radio } = fakeRadio();
+  radio.readWifi = () => ({
+    result: Promise.resolve(SET_ONLY),
+    cancel: async () => {},
+  });
+  const reports: WatchEvent[] = [];
+  const w = new Watch(radio, (ev) => ev.type === 'wifi' && reports.push(ev), { tickMs: 50 });
+  w.start(null);
+  await sleep(80);
+  r.advertise(A);
+  await sleep(150);
+  await w.stop();
+  const wifi = reports.flatMap((ev) => (ev.type === 'wifi' ? [ev.report] : []));
+  assert.equal(wifi.length, 1, 'one report');
+  assert.equal(wifi[0].host, null, 'with no address to check');
+  assert.equal(wifi[0].status, 'ready:192.168.0.140:0', 'and the status that has one');
+  assert.deepEqual(r.probes, [], 'port 0 is never asked, nor port 80 for it');
 });
 
 test('a scanner that cannot start says so, and is not hammered', async () => {

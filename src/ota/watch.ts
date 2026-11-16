@@ -164,6 +164,10 @@ export class Schedule {
 
     e.readFails = 0;
     e.status = outcome.value;
+    // No endpoint for a board with Bluetooth settings only ("ready:<ip>:0")
+    // either: on its network and serving nothing, so it is never pinged, and
+    // it is asked again in IDLE_RECHECK like a board with no network. Its
+    // address travels in the status (settingsOnlyHost).
     const endpoint = parseWifiStatus(outcome.value);
     if (!endpoint) {
       const moved = e.host !== null;

@@ -20,6 +20,7 @@ import {
   applyReport,
   checkedLine,
   isListed,
+  isSettingsOnly,
   lonePick,
   networkLine,
   newsFor,
@@ -94,6 +95,30 @@ test('the address leads when there is one, the Bluetooth id otherwise', () => {
   assert.equal(rowSubtitle(board(0), { status: 'off' }, true, 1_000).text,
     `no Wi-Fi set - Bluetooth only · ${ID}`);
   assert.equal(rowSubtitle(board(0), undefined, false, 1_000).text, ID);
+});
+
+test('a board with Bluetooth settings only shows its address, and what it takes', () => {
+  // ESP32-Tools 1.6.0's "Settings only": the watch reports the status with no
+  // address to check, and the row reads like the desktop's.
+  const caps = applyReport(undefined,
+    { id: ID, supported: true, status: 'ready:192.168.0.140:0', host: null }, 1);
+  assert.deepEqual(caps, { supported: true, status: 'ready:192.168.0.140:0' },
+    'nothing to verify, so nothing is marked unchecked');
+  assert.equal(isSettingsOnly(caps), true);
+  assert.equal(isSettingsOnly({ host: '10.0.0.9', port: 80, status: 'ready:10.0.0.9:80' }), false,
+    'an OTA board is not one');
+  assert.deepEqual(networkLine(caps, true),
+    { text: '192.168.0.140 · Bluetooth settings only', ip: true });
+  assert.equal(rowSubtitle(board(0, { name: 'ESP32C3-WIFI' }), caps, true, 1_000).text,
+    '192.168.0.140 · Bluetooth settings only', 'the address leads, without a port 0');
+  assert.match(checkedLine(caps)!, /^Bluetooth settings only: .*Change settings over BLE.*over USB$/,
+    'the selected row says how to change it, and that firmware goes by cable');
+  const news = newsFor('ESP32C3-WIFI',
+    { id: ID, supported: true, status: 'ready:192.168.0.140:0', host: null }, undefined)!;
+  assert.equal(news.text,
+    'ESP32C3-WIFI is on its network at 192.168.0.140 - Bluetooth settings only, no OTA service');
+  assert.equal(news.level, 'info');
+  assert.equal(news.key, 'status:ready:192.168.0.140:0', 'a new address is news again');
 });
 
 test('a board that goes quiet is greyed out, then dropped', () => {

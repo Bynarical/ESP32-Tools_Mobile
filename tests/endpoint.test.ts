@@ -17,6 +17,7 @@ import {
   describeFirmware,
   parseWifiStatus,
   probeEndpoint,
+  settingsOnlyHost,
   stillComingUp,
 } from '../src/ota/endpoint';
 
@@ -28,6 +29,19 @@ test('ready:<ip>:<port> is an address, and nothing else is', () => {
   for (const s of ['', 'off', 'adopting', 'connecting:Home', 'failed:host-no-wifi',
     'ready:192.168.0.127', 'ready:192.168.0.127:http', null, undefined]) {
     assert.equal(parseWifiStatus(s), null, String(s));
+  }
+});
+
+test('ready:<ip>:0 is a board with Bluetooth settings only, not an address to ask', () => {
+  // ESP32-Tools 1.6.0: OTA_SETTINGS_ONLY firmware, on its network, serving nothing.
+  assert.equal(parseWifiStatus('ready:192.168.0.140:0'), null, 'port 0 is no endpoint');
+  assert.equal(parseWifiStatus('ready:192.168.0.140:0|n1'), null, 'trace or not');
+  assert.equal(settingsOnlyHost('ready:192.168.0.140:0'), '192.168.0.140',
+    'but the address is still read');
+  assert.equal(settingsOnlyHost('ready:192.168.0.140:0|n1'), '192.168.0.140');
+  for (const s of ['ready:192.168.0.127:80', 'ready:10.0.0.9:8080', 'ready:10.0.0.9:00',
+    'connecting:Home', 'off', '', null, undefined]) {
+    assert.equal(settingsOnlyHost(s), null, `an OTA board or no address is not one: ${s}`);
   }
 });
 

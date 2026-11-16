@@ -8,7 +8,8 @@
  * measured with a GET /ping rather than taken on the board's word.
  *
  * Ported from ESP32-Tools 1.5.0: `parse_wifi_status()` in `bleota.py`, and
- * `_parse_ping()`, `still_coming_up()` and `probe_endpoint()` in `wifiota.py`.
+ * `_parse_ping()`, `still_coming_up()` and `probe_endpoint()` in `wifiota.py`;
+ * from 1.6.0, `settings_only_host()` and port 0 meaning "no endpoint".
  * The web front end imports `parsePing` from here too, so the check that stops
  * an image going to somebody else's web server exists once.
  *
@@ -28,6 +29,9 @@ export const DEFAULT_PORT = 80;
  * on. It should never follow "ready", but a port that fails to parse because
  * of a suffix would silently lose the address, so anything after the first
  * "|" is ignored regardless.
+ *
+ * Port 0 is null too: a board on its network with nothing to upload to and
+ * nothing to ping - see settingsOnlyHost().
  */
 export function parseWifiStatus(
   status: string | null | undefined
@@ -37,7 +41,23 @@ export function parseWifiStatus(
   if (!s.startsWith('ready:')) return null;
   const bits = s.split(':');
   if (bits.length < 3 || !/^\d+$/.test(bits[2])) return null;
-  return { host: bits[1], port: Number(bits[2]) };
+  const port = Number(bits[2]);
+  return port ? { host: bits[1], port } : null;
+}
+
+/**
+ * The address of a board that runs Bluetooth settings only, else null.
+ *
+ * Firmware built with OTA_SETTINGS_ONLY (ESP32-Tools 1.6.0's "Settings only")
+ * reports "ready:<ip>:0" once the project's own station has an address:
+ * joined, with its name and Wi-Fi changeable over BLE, and serving nothing -
+ * no OTA service, no /ping. The address is worth showing; there is nothing at
+ * it for this app to ask. Ported from `settings_only_host()` in `bleota.py`.
+ */
+export function settingsOnlyHost(status: string | null | undefined): string | null {
+  if (!status) return null;
+  const bits = status.split('|', 1)[0].trim().split(':');
+  return bits.length === 3 && bits[0] === 'ready' && bits[2] === '0' ? bits[1] : null;
 }
 
 /**

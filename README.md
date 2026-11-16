@@ -18,7 +18,7 @@ full matrix of what works where.
 
 > **Status: not yet run on a device.** The protocol, the image inspector, the
 > transfer state machine, the settings path, the retry policy and the live
-> board list are unit-tested (118 tests) and the whole app type-checks against
+> board list are unit-tested (122 tests) and the whole app type-checks against
 > the real library types, but nobody has installed this on a phone or pointed
 > it at a board. See [Building](#building) — this machine has no Android SDK.
 
@@ -62,6 +62,14 @@ When the list has heard exactly one board for 3.5 s, that board is picked for
 you. Not sooner: boards are heard one at a time, so the first one is always
 "the only board" for a moment, and picking it then would pick at random on a
 bench of four. A tap always wins, and a pick is never replaced.
+
+A board built with ESP32 Tools 1.6.0's "Settings only" (`OTA_SETTINGS_ONLY`
+in a product firmware) reports `ready:<ip>:0`: it is on its network, its name
+and Wi-Fi change over BLE ("Change settings over BLE"), and it has no OTA
+service and no `/ping`. Its row reads `192.168.0.140 · Bluetooth settings
+only`; it is never pinged - port 0 is not an address, and is not taken to mean
+port 80 either - and is asked again over Bluetooth every 30 s, like a board
+with no network. Selected, it says that firmware goes to it over USB.
 
 The log gets a line only when a board's state changes — it joins its network,
 moves to a new address, or stops answering. The same answer every few seconds
@@ -234,7 +242,7 @@ wire protocol and the flow control — testable in plain node with a fake board.
 ## Testing
 
 ```bash
-npm test        # 118 tests, all front ends
+npm test        # 122 tests, all front ends
 npm run typecheck
 ```
 

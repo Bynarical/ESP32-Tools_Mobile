@@ -3,10 +3,11 @@
  * line, which board is present, and when a lone board may be picked for you.
  *
  * Ported from the ESP32 Tools 1.5.0 renderer (`targets.js`, `events.js`,
- * `state.js`), which WiFi Setup 2.3.0 follows too. Pure, so the rules that
+ * `state.js`), which WiFi Setup 2.3.0 follows too; 1.6.0 added the board with
+ * Bluetooth settings only (its `settingsOnlyBoard()`, `isSettingsOnly()` here). Pure, so the rules that
  * decide what a person is told are tested beside the protocol.
  */
-import { describeFirmware } from './endpoint';
+import { describeFirmware, settingsOnlyHost } from './endpoint';
 import type { WatchState, WifiReport } from './watch';
 
 /** Not heard for this long: shown as gone quiet. */
@@ -100,6 +101,9 @@ export function networkLine(
   if (c.supported === false) {
     return { text: 'no Wi-Fi (needs USB re-provision)', ip: false };
   }
+  // On its network, and nothing at the address for this phone to check.
+  const settingsAt = settingsOnlyHost(c.status);
+  if (settingsAt) return { text: `${settingsAt} · Bluetooth settings only`, ip: true };
   if (c.host) {
     const at = `${c.host}:${c.port}`;
     if (c.verified === false) return { text: `${at} · not reachable from this phone`, ip: true };
@@ -130,11 +134,25 @@ export function clock(ms: number): string {
 }
 
 /**
+ * A board that runs Bluetooth settings only (ESP32-Tools 1.6.0): its Wi-Fi
+ * status is "ready:<ip>:0". Name and Wi-Fi change over BLE; it has no OTA
+ * service, so an upload to it can only fail.
+ */
+export const isSettingsOnly = (c: WifiCaps | undefined): boolean =>
+  settingsOnlyHost(c?.status) !== null;
+
+/**
  * The selected board's last check from this phone, for under its row: when,
  * and - when nothing answered - what happened instead. The desktop's Target
- * card says the same about the PC.
+ * card says the same about the PC. A board with Bluetooth settings only has
+ * no check to report, so it gets what the desktop's row tooltip says instead:
+ * what it takes, and how.
  */
 export function checkedLine(c: WifiCaps | undefined): string | null {
+  if (isSettingsOnly(c)) {
+    return 'Bluetooth settings only: name and Wi-Fi change over BLE ("Change ' +
+      'settings over BLE"), firmware goes over USB';
+  }
   if (!c?.host || c.checkedAt === undefined) return null;
   const at = `checked ${clock(c.checkedAt)}`;
   if (c.verified === false) {
@@ -202,6 +220,11 @@ export function lonePick(
 /** What a board said about its Wi-Fi, in the log's words. */
 function statusNews(who: string, status: string | null | undefined): [string, LogLevel] {
   const s = bare(status);
+  const settingsAt = settingsOnlyHost(s);
+  if (settingsAt) {
+    return [`${who} is on its network at ${settingsAt} - Bluetooth settings only, ` +
+      'no OTA service', 'info'];
+  }
   if (s.startsWith('connecting:')) return [`${who} is joining "${s.slice(11)}" - no IP address yet`, 'info'];
   if (s === 'adopting') return [`${who} is waiting for its firmware to start Wi-Fi`, 'info'];
   if (s === 'off') return [`${who} has no Wi-Fi network set - Bluetooth only`, 'info'];
