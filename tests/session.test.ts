@@ -17,12 +17,17 @@ import {
   EV_ERROR,
   EV_PROGRESS,
   EV_READY,
+  NO_OTA,
+  UPLOAD_RETRIES,
 } from '../src/ota/protocol';
-import { OtaIo, OtaSession, Phase } from '../src/ota/session';
+import { retrying } from '../src/ota/retry';
+import { OtaIo, OtaSession, Phase, noOtaOutcome, worthAnotherGo } from '../src/ota/session';
 
 /** A board that speaks the protocol back, with each reflex switchable. */
 class FakeBoard implements OtaIo {
   readonly chunkSize: number;
+  /** false: firmware built with OTA_SETTINGS_ONLY - no CTRL, no DATA. */
+  hasOtaService?: boolean;
   ctrl: number[] = [];
   dataWrites: number[] = [];
   bytesReceived = 0;
@@ -334,4 +339,48 @@ test('a device error carries the board\u2019s own code, so a retry policy can re
   const quiet = await run(stalled, firmware(65536)).promise;
   assert.equal(quiet.ok, false);
   assert.equal(quiet.deviceCode, undefined);
+});
+
+// ------------------------------------------ Bluetooth settings only (1.6.0)
+test('a board with Bluetooth settings only is told so at once, and nothing is written', async () => {
+  const board = new FakeBoard();
+  board.hasOtaService = false;
+  const phases: Phase[] = [];
+  const { promise } = run(board, firmware(5000), {}, { onPhase: (p: Phase) => phases.push(p) });
+  const out = await promise;
+  assert.equal(out.ok, false);
+  assert.equal(out.noOta, true, 'marked, so a retry policy can read it');
+  assert.equal(out.error, NO_OTA);
+  assert.match(out.hint ?? '', /USB/, 'and pointed at the cable');
+  assert.deepEqual(board.ctrl, [], 'no START to a characteristic that is not there');
+  assert.equal(board.dataWrites.length, 0);
+  assert.deepEqual(phases, [], 'and no erasing phase shown');
+});
+
+test('a transport that cannot tell still uploads, as it always did', async () => {
+  const board = new FakeBoard();
+  board.hasOtaService = undefined;
+  const out = await run(board, firmware(1000)).promise;
+  assert.equal(out.ok, true, out.error ?? '');
+});
+
+test('no OTA service is final on the first try; a link failure is not', async () => {
+  let calls = 0;
+  const out = await retrying(async () => {
+    calls += 1;
+    return noOtaOutcome();
+  }, {
+    attempts: 1 + UPLOAD_RETRIES,
+    delayMs: 0,
+    retryable: (o) => (o.ok ? worthAnotherGo(o.value) : true),
+    sleep: async () => {},
+  });
+  assert.equal(calls, 1, 'no retry changes what the firmware can do');
+  assert.equal(out.noOta, true);
+
+  assert.equal(worthAnotherGo({ ok: false, error: 'stalled' }), true, 'a stall is the link');
+  assert.equal(worthAnotherGo({ ok: false, deviceCode: 0x11 }), false, 'a refused image is not');
+  assert.equal(worthAnotherGo({ ok: false, stopped: true }), false);
+  assert.equal(worthAnotherGo({ ok: false, cancelled: true }), false);
+  assert.equal(worthAnotherGo({ ok: true }), false);
 });

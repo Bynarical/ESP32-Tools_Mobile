@@ -14,6 +14,8 @@ import { Gate, waitAny } from '../lib/gate';
 import {
   DEFAULT_WINDOW,
   DONE_TIMEOUT_MS,
+  NO_OTA,
+  NO_OTA_HINT,
   READY_TIMEOUT_MS,
   STALL_TIMEOUT_MS,
   StatusEvent,
@@ -21,6 +23,7 @@ import {
   encodeAbort,
   encodeEnd,
   encodeStart,
+  isFatalDeviceCode,
 } from './protocol';
 
 export interface OtaIo {
@@ -30,6 +33,12 @@ export interface OtaIo {
   writeData(bytes: Uint8Array, withResponse: boolean): Promise<void>;
   /** Largest payload a single write may carry, from the negotiated MTU. */
   readonly chunkSize: number;
+  /**
+   * false when the board's service has no CTRL characteristic - firmware
+   * built with OTA_SETTINGS_ONLY, which takes settings and no image.
+   * Undefined when the transport cannot tell; the transfer then finds out.
+   */
+  readonly hasOtaService?: boolean;
 }
 
 export type Phase =
@@ -80,7 +89,35 @@ export interface OtaOutcome {
    * image and will come back identical on every attempt.
    */
   deviceCode?: number;
+  /**
+   * The board has no OTA service (Bluetooth settings only). Final: the
+   * caller's retry policy must not try again.
+   */
+  noOta?: boolean;
 }
+
+/**
+ * What an upload to a board with Bluetooth settings only comes to, said by
+ * name rather than as a write to a missing characteristic. The desktop's
+ * `NoOtaService`; callers that check `hasOtaService` before anything else
+ * return this themselves.
+ */
+export const noOtaOutcome = (): OtaOutcome => ({
+  ok: false,
+  noOta: true,
+  error: NO_OTA,
+  hint: NO_OTA_HINT,
+});
+
+/**
+ * Whether a failed upload attempt is the link's fault rather than a verdict -
+ * the desktop backend's retry rule, shared by the app and the web page. A
+ * cancel, a stop the caller chose (`stopped`: the settings before it were
+ * refused), a board with no OTA service and an image the board refused are
+ * all final.
+ */
+export const worthAnotherGo = (o: OtaOutcome & { stopped?: boolean }): boolean =>
+  !o.ok && !o.cancelled && !o.stopped && !o.noOta && !isFatalDeviceCode(o.deviceCode);
 
 export class OtaSession {
   private readonly ready = new Gate();
@@ -164,6 +201,13 @@ export class OtaSession {
   }
 
   async run(): Promise<OtaOutcome> {
+    // A board built with OTA_SETTINGS_ONLY has the service and no CTRL.
+    // Nothing is written to it, and nothing about it is worth a retry.
+    if (this.io.hasOtaService === false) {
+      this.log('the board has no OTA service - Bluetooth settings only', 'error');
+      return noOtaOutcome();
+    }
+
     const total = this.firmware.length;
     const chunk = this.io.chunkSize;
 

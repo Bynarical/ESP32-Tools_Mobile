@@ -5,7 +5,7 @@
  * `bleota.py` in ESP32-Tools), which is the reference implementation, and from
  * the `notify_error()` call sites in the firmware's `main/ble_ota_main.c`. Both
  * sides must agree byte for byte, so the opcodes and the error table are
- * transcribed rather than reinvented. Kept in step with ESP32-Tools 1.5.0.
+ * transcribed rather than reinvented. Kept in step with ESP32-Tools 1.6.0.
  *
  * Deliberately free of React Native imports: everything here is testable in
  * plain node, which is the only way to check a protocol without a board.
@@ -78,6 +78,22 @@ export const FATAL_DEVICE_CODES: readonly number[] = [0x02, 0x03, 0x11];
 
 export const isFatalDeviceCode = (code: number | undefined | null): boolean =>
   code != null && FATAL_DEVICE_CODES.includes(code);
+
+/**
+ * A board whose firmware was built with OTA_SETTINGS_ONLY (ESP32-Tools 1.6.0's
+ * "Settings only"): the service with STAT, WIFI and CFG, and no CTRL or DATA.
+ * A capability fact, final on the first try - no retry or second connection
+ * changes what the firmware on the board can do. The desktop's `NO_OTA` and
+ * `NO_OTA_HINT` in `protocol.py`, with the remedy put in this app's terms.
+ */
+export const NO_OTA =
+  'This board runs Bluetooth settings only: its name and Wi-Fi can be ' +
+  'changed over BLE, but its firmware has no OTA service to send an image to.';
+export const NO_OTA_HINT =
+  'Flash it over USB with ESP32 Tools. To make it updatable over the air ' +
+  'again, build its project with "OTA + settings" chosen under Source folder ' +
+  'and flash that over USB once. Its name and Wi-Fi can still be changed ' +
+  'here, with "Change settings over BLE".';
 
 /**
  * Settings that could not be stored before an upload because the board's

@@ -25,6 +25,7 @@ import {
   CTRL_UUID,
   DATA_UUID,
   DEFAULT_DEVICE_NAME,
+  NO_OTA,
   STAT_UUID,
   SVC_UUID,
 } from '../../../src/ota/protocol';
@@ -134,16 +135,33 @@ function isTooLong(e: unknown): boolean {
   );
 }
 
-function asCfgError(e: unknown): unknown {
+function isNotFound(e: unknown): boolean {
   const name = (e as { name?: string } | null)?.name ?? '';
   const text = (e instanceof Error ? e.message : String(e)).toLowerCase();
-  if (name === 'NotFoundError' || text.includes('no valid characteristic') ||
-      text.includes('not found')) {
+  return name === 'NotFoundError' || text.includes('no valid characteristic') ||
+    text.includes('not found');
+}
+
+function asCfgError(e: unknown): unknown {
+  if (isNotFound(e)) {
     return new MissingCharacteristicError(
       'the board has no settings characteristic'
     );
   }
   return e;
+}
+
+/** A characteristic the board may not have: null rather than a rejection. */
+async function optionalCharacteristic(
+  service: BluetoothService,
+  uuid: string
+): Promise<BluetoothCharacteristic | null> {
+  try {
+    return await service.getCharacteristic(uuid);
+  } catch (e) {
+    if (isNotFound(e)) return null;
+    throw e;
+  }
 }
 
 const bytesOf = (v: DataView): Uint8Array =>
@@ -156,8 +174,9 @@ export class WebBoardLink implements OtaIo, CfgIo {
   private constructor(
     private readonly device: BluetoothDeviceLike,
     private readonly service: BluetoothService,
-    private readonly ctrl: BluetoothCharacteristic,
-    private readonly data: BluetoothCharacteristic,
+    // Null on a board with Bluetooth settings only (OTA_SETTINGS_ONLY).
+    private readonly ctrl: BluetoothCharacteristic | null,
+    private readonly data: BluetoothCharacteristic | null,
     private readonly stat: BluetoothCharacteristic,
     private readonly onStatusBound: (e: Event) => void
   ) {}
@@ -177,6 +196,15 @@ export class WebBoardLink implements OtaIo, CfgIo {
     return this.device.name ?? 'the board';
   }
 
+  /**
+   * False for firmware built with OTA_SETTINGS_ONLY: the service, STAT and
+   * CFG are there, so settings work as ever, and there is nothing to send an
+   * image to.
+   */
+  get hasOtaService(): boolean {
+    return this.ctrl !== null && this.data !== null;
+  }
+
   static async connect(
     device: BluetoothDeviceLike,
     onStatus: (bytes: Uint8Array) => void,
@@ -186,9 +214,11 @@ export class WebBoardLink implements OtaIo, CfgIo {
 
     const server = await device.gatt.connect();
     const service = await server.getPrimaryService(SVC_UUID);
+    // CTRL and DATA are optional: a board with Bluetooth settings only has
+    // neither, and must still connect for its settings.
     const [ctrl, data, stat] = await Promise.all([
-      service.getCharacteristic(CTRL_UUID),
-      service.getCharacteristic(DATA_UUID),
+      optionalCharacteristic(service, CTRL_UUID),
+      optionalCharacteristic(service, DATA_UUID),
       service.getCharacteristic(STAT_UUID),
     ]);
 
@@ -209,6 +239,7 @@ export class WebBoardLink implements OtaIo, CfgIo {
   }
 
   async writeCtrl(bytes: Uint8Array): Promise<void> {
+    if (!this.ctrl) throw new Error(NO_OTA);
     await this.ctrl.writeValueWithResponse(bytes);
   }
 
@@ -235,6 +266,7 @@ export class WebBoardLink implements OtaIo, CfgIo {
   }
 
   private raw(bytes: Uint8Array, withResponse: boolean): Promise<void> {
+    if (!this.data) return Promise.reject(new Error(NO_OTA));
     return withResponse
       ? this.data.writeValueWithResponse(bytes)
       : this.data.writeValueWithoutResponse(bytes);

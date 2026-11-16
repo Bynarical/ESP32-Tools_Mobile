@@ -137,6 +137,8 @@ function fakeImage(
     signed?: boolean;
     withDesc?: boolean;
     withOtaSvc?: boolean;
+    /** The service without CTRL: firmware built with OTA_SETTINGS_ONLY. */
+    settingsOnly?: boolean;
     size?: number;
   } = {}
 ): Uint8Array {
@@ -164,6 +166,15 @@ function fakeImage(
         0x00, 0xff, 0x00, 0x00],
       0x400
     );
+    // CTRL, a characteristic of the same base UUID, which a settings-only
+    // build leaves out.
+    if (!opts.settingsOnly) {
+      b.set(
+        [0x10, 0x2a, 0x3b, 0x4c, 0x5a, 0x6e, 0x1f, 0x9d, 0x2c, 0x4b, 0x3e, 0x8a,
+          0x01, 0xff, 0x00, 0x00],
+        0x420
+      );
+    }
   }
   if (opts.signed !== false) b[size - 4096] = 0xe7;
   return b;
@@ -247,6 +258,26 @@ test('an image without the OTA service warns that it is one-way', () => {
   assert.equal(info.keepsOta, false);
   assert.equal(info.problems.length, 0, 'it still boots, so not a problem');
   assert.ok(info.warnings.some((w) => /USB cable/.test(w)));
+});
+
+test('an image with Bluetooth settings only is told apart from an OTA one', () => {
+  const info = inspectImage(fakeImage({ settingsOnly: true }));
+  assert.equal(info.hasBleSettings, true);
+  assert.equal(info.keepsOta, false, 'the service without CTRL takes no image');
+  assert.equal(info.problems.length, 0, 'built that way on purpose');
+  assert.ok(info.warnings.some((w) => /Bluetooth settings only/.test(w) && /USB/.test(w)));
+  assert.ok(!info.warnings.some((w) => /OTA service was not found/.test(w)),
+    'said plainly rather than as the no-OTA alarm');
+  assert.match(summarize(info), /Bluetooth settings only, no OTA/);
+
+  const marker = [...'wifi_ssid'].map((c) => c.charCodeAt(0));
+  const withWifi = fakeImage({ settingsOnly: true });
+  withWifi.set(marker, 0x600);
+  assert.equal(inspectImage(withWifi).keepsWifiOta, false,
+    'its Wi-Fi settings are not a Wi-Fi OTA transport');
+
+  const ota = inspectImage(fakeImage());
+  assert.equal(ota.hasBleSettings && ota.keepsOta, true, 'an OTA image has both');
 });
 
 test('non-images are rejected without pretending to parse them', () => {

@@ -21,13 +21,12 @@ import {
   summarizeStored,
 } from '../../src/ota/config';
 import { ConfigSession, type CfgOutcome } from '../../src/ota/configSession';
-import { OtaSession } from '../../src/ota/session';
+import { OtaSession, noOtaOutcome, worthAnotherGo } from '../../src/ota/session';
 import { describeAttempt, retrying } from '../../src/ota/retry';
 import {
   RETRY_DELAY_MS,
   SETTINGS_ATTEMPTS,
   UPLOAD_RETRIES,
-  isFatalDeviceCode,
 } from '../../src/ota/protocol';
 
 import {
@@ -351,6 +350,13 @@ async function bleAttempt(firmware: LoadedFirmware, cfg: BoardConfig | null) {
   try {
     log(`connected - ${link.chunkSize} bytes per write`);
 
+    // Bluetooth settings only: said before any settings are written, so the
+    // board is left as it was. Its settings have a button of their own.
+    if (!link.hasOtaService) {
+      log('the board has no OTA service - Bluetooth settings only', 'error');
+      return noOtaOutcome();
+    }
+
     if (cfg) {
       setPhase('storing the settings');
       const cfgSession = new ConfigSession(link, {
@@ -421,12 +427,7 @@ async function runBle(firmware: LoadedFirmware): Promise<void> {
     {
       attempts: UPLOAD_RETRIES + 1,
       delayMs: RETRY_DELAY_MS,
-      retryable: (o) => {
-        if (!o.ok) return true;
-        const v = o.value as { ok: boolean; cancelled?: boolean; stopped?: boolean; deviceCode?: number | null };
-        if (v.ok || v.cancelled || v.stopped) return false;
-        return !isFatalDeviceCode(v.deviceCode ?? null);
-      },
+      retryable: (o) => (o.ok ? worthAnotherGo(o.value) : true),
       onRetry: (attempt) => log(`retrying - attempt ${attempt}`, 'warn'),
     }
   );

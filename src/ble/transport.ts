@@ -263,7 +263,9 @@ export class BoardLink implements OtaIo, CfgIo {
   private constructor(
     private readonly device: Device,
     private readonly subscriptions: Subscription[],
-    mtu: number
+    mtu: number,
+    /** false for a board with Bluetooth settings only - see OtaIo. */
+    readonly hasOtaService?: boolean
   ) {
     this.chunkSize = chunkForMtu(mtu);
   }
@@ -283,6 +285,18 @@ export class BoardLink implements OtaIo, CfgIo {
       timeout: CONNECT_TIMEOUT_MS,
     });
     await device.discoverAllServicesAndCharacteristics();
+
+    // Firmware built with OTA_SETTINGS_ONLY has the service and no CTRL: it
+    // takes settings and no image. Known from discovery, so an upload can say
+    // so before it writes anything. Left undefined when the list cannot be
+    // had - the transfer finds out the old way.
+    let hasOtaService: boolean | undefined;
+    try {
+      const chars = await device.characteristicsForService(SVC_UUID);
+      hasOtaService = chars.some((c) => c.uuid.toLowerCase() === CTRL_UUID);
+    } catch {
+      hasOtaService = undefined;
+    }
 
     let mtu = device.mtu ?? 23;
     if (Platform.OS === 'android') {
@@ -310,7 +324,7 @@ export class BoardLink implements OtaIo, CfgIo {
       }
     );
 
-    return new BoardLink(device, [dropped, status], mtu);
+    return new BoardLink(device, [dropped, status], mtu, hasOtaService);
   }
 
   async writeCtrl(bytes: Uint8Array): Promise<void> {

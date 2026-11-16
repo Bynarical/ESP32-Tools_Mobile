@@ -31,14 +31,18 @@ export const CHIP_IDS: Record<number, string> = {
 
 /**
  * The OTA service UUID as NimBLE stores it, little-endian. Finding it in an
- * image is a reliable proxy for "this firmware can still be updated
+ * image used to be the whole proxy for "this firmware can still be updated
  * wirelessly" - an image without it boots fine and then can only be reached
- * with a cable.
+ * with a cable. Since ESP32-Tools 1.6.0 the same service can be built without
+ * OTA (OTA_SETTINGS_ONLY), which keeps the service and drops CTRL: so the
+ * service says the board is reachable over BLE, and CTRL says it takes an
+ * image. As `appimage.py` has it.
  */
 const OTA_SVC_BYTES = [
   0x10, 0x2a, 0x3b, 0x4c, 0x5a, 0x6e, 0x1f, 0x9d, 0x2c, 0x4b, 0x3e, 0x8a, 0x00,
   0xff, 0x00, 0x00,
 ];
+const OTA_CTRL_BYTES = [...OTA_SVC_BYTES.slice(0, 12), 0x01, 0xff, 0x00, 0x00];
 
 /**
  * The NVS key the Wi-Fi OTA transport reads its network from. Present only in
@@ -59,6 +63,11 @@ export interface ImageInfo {
   buildTime: string | null;
   idfVersion: string | null;
   signed: boolean;
+  /**
+   * Carries the BLE service: name and Wi-Fi stay changeable over BLE. True
+   * for an OTA image and for one built with Bluetooth settings only.
+   */
+  hasBleSettings: boolean;
   /** Carries the BLE OTA service, so the board stays updatable over the air. */
   keepsOta: boolean;
   /** Also carries the Wi-Fi OTA transport. */
@@ -97,6 +106,7 @@ export function inspectImage(bytes: Uint8Array, name?: string): ImageInfo {
     buildTime: null,
     idfVersion: null,
     signed: false,
+    hasBleSettings: false,
     keepsOta: false,
     keepsWifiOta: false,
     problems: [],
@@ -136,8 +146,9 @@ export function inspectImage(bytes: Uint8Array, name?: string): ImageInfo {
     bytes.length >= SIG_BLOCK_SIZE &&
     bytes[bytes.length - SIG_BLOCK_SIZE] === SIG_BLOCK_MAGIC;
 
-  info.keepsOta = findBytes(bytes, OTA_SVC_BYTES);
-  info.keepsWifiOta = findBytes(bytes, WIFI_OTA_MARKER);
+  info.hasBleSettings = findBytes(bytes, OTA_SVC_BYTES);
+  info.keepsOta = info.hasBleSettings && findBytes(bytes, OTA_CTRL_BYTES);
+  info.keepsWifiOta = info.keepsOta && findBytes(bytes, WIFI_OTA_MARKER);
 
   if (!info.signed) {
     // Unsigned is the expected shape of an image now: the desktop toolchain
@@ -165,7 +176,14 @@ export function inspectImage(bytes: Uint8Array, name?: string): ImageInfo {
         ', not the ESP32-C3. It would not boot.'
     );
   }
-  if (!info.keepsOta) {
+  if (info.hasBleSettings && !info.keepsOta) {
+    // Built that way on purpose, and said once rather than as an alarm.
+    info.warnings.push(
+      'This image carries Bluetooth settings only: once it runs, the ' +
+        "board's name and Wi-Fi network can be changed over BLE, but it has " +
+        'no OTA service - every later firmware goes over USB.'
+    );
+  } else if (!info.keepsOta) {
     info.warnings.push(
       'The OTA service was not found in this image. It will run, but the board ' +
         'will only be updatable with a USB cable afterwards - this is a one-way ' +
@@ -173,7 +191,7 @@ export function inspectImage(bytes: Uint8Array, name?: string): ImageInfo {
         'the bootloader reverts on the next reset. The service is compiled ' +
         'into the application, so it cannot be added to a .bin that is ' +
         'already built: build that project with the desktop app, pointed at ' +
-        'its source folder with "Keep OTA in this project" checked, or run ' +
+        'its source folder with "OTA + settings" chosen, or run ' +
         'add-ota against the project once so its own builds keep it.'
     );
   }
@@ -199,6 +217,8 @@ export function summarize(info: ImageInfo): string {
       ? info.keepsWifiOta
         ? 'keeps OTA (BLE + Wi-Fi)'
         : 'keeps OTA (BLE)'
+      : info.hasBleSettings
+      ? 'Bluetooth settings only, no OTA'
       : 'no OTA'
   );
   bits.push(info.signed ? 'signed' : 'unsigned');

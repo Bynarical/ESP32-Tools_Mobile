@@ -27,6 +27,7 @@
     "src/ota/boardList.ts",
     "web/src/capabilities.ts",
     "web/src/transport/wifiParse.ts",
+    "web/src/transport/webble.ts",
     "tests/**/*.ts",
     "web/tests/**/*.ts"
   ]

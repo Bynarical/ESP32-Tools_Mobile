@@ -65,12 +65,18 @@ import {
   RETRY_DELAY_MS,
   SETTINGS_ATTEMPTS,
   UPLOAD_RETRIES,
-  isFatalDeviceCode,
 } from './src/ota/protocol';
 import { LoadedFirmware, pickFirmware } from './src/ota/firmwareFile';
 import { summarize } from './src/ota/image';
 import { describeAttempt, retrying } from './src/ota/retry';
-import { OtaOutcome, OtaSession, Phase, Progress } from './src/ota/session';
+import {
+  OtaOutcome,
+  OtaSession,
+  Phase,
+  Progress,
+  noOtaOutcome,
+  worthAnotherGo,
+} from './src/ota/session';
 import {
   SETTLE_AFTER_SETTINGS_MS,
   SETTLE_AFTER_UPLOAD_MS,
@@ -306,10 +312,6 @@ type UploadStep = OtaOutcome & { stopped?: boolean };
 
 /** Where the settings that ride along with an upload have got to. */
 type CfgStage = 'pending' | 'stored' | 'deferred' | 'none';
-
-/** Whether a failed attempt is the link's fault rather than a verdict. */
-const worthAnotherGo = (o: UploadStep): boolean =>
-  !o.ok && !o.cancelled && !o.stopped && !isFatalDeviceCode(o.deviceCode);
 
 export default function App() {
   const [btState, setBtState] = useState<string>('unknown');
@@ -707,6 +709,14 @@ export default function App() {
       );
       try {
         addLog(`connected - ${link.chunkSize} bytes per write`);
+
+        // Bluetooth settings only: no CTRL, so no image can go to it. Said
+        // before the settings that ride along are written, so the board is
+        // left exactly as it was - its settings have a button of their own.
+        if (link.hasOtaService === false) {
+          addLog('the board has no OTA service - Bluetooth settings only', 'error');
+          return noOtaOutcome();
+        }
 
         if (cfgStage.state === 'pending' && cfgPending) {
           setPhaseText('storing the settings');

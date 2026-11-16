@@ -18,7 +18,7 @@ full matrix of what works where.
 
 > **Status: not yet run on a device.** The protocol, the image inspector, the
 > transfer state machine, the settings path, the retry policy and the live
-> board list are unit-tested (122 tests) and the whole app type-checks against
+> board list are unit-tested (129 tests) and the whole app type-checks against
 > the real library types, but nobody has installed this on a phone or pointed
 > it at a board. See [Building](#building) — this machine has no Android SDK.
 
@@ -70,6 +70,14 @@ service and no `/ping`. Its row reads `192.168.0.140 · Bluetooth settings
 only`; it is never pinged - port 0 is not an address, and is not taken to mean
 port 80 either - and is asked again over Bluetooth every 30 s, like a board
 with no network. Selected, it says that firmware goes to it over USB.
+
+An upload to such a board stops as soon as it connects, before any settings
+that ride along are written, and is not retried: the board's service has no
+CTRL characteristic, and no second attempt changes that (the desktop's
+`no_ota`). Its name and Wi-Fi still change with "Change settings over BLE",
+from the app and from the web page alike. A firmware image built that way is
+labelled "Bluetooth settings only, no OTA" when it is picked, with a warning
+that every later firmware goes over USB, rather than "keeps OTA".
 
 The log gets a line only when a board's state changes — it joins its network,
 moves to a new address, or stops answering. The same answer every few seconds
@@ -242,7 +250,7 @@ wire protocol and the flow control — testable in plain node with a fake board.
 ## Testing
 
 ```bash
-npm test        # 122 tests, all front ends
+npm test        # 129 tests, all front ends
 npm run typecheck
 ```
 
