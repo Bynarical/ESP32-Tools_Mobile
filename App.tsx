@@ -64,19 +64,18 @@ import {
   DEFERRED_CONFIG_TIMEOUT_MS,
   RETRY_DELAY_MS,
   SETTINGS_ATTEMPTS,
-  UPLOAD_RETRIES,
 } from './src/ota/protocol';
 import { LoadedFirmware, pickFirmware } from './src/ota/firmwareFile';
 import { summarize } from './src/ota/image';
 import { describeAttempt, retrying } from './src/ota/retry';
 import {
-  OtaOutcome,
   OtaSession,
   Phase,
   Progress,
+  TransferState,
   noOtaOutcome,
-  worthAnotherGo,
 } from './src/ota/session';
+import { UploadStep, uploadWithRetries } from './src/ota/upload';
 import {
   SETTLE_AFTER_SETTINGS_MS,
   SETTLE_AFTER_UPLOAD_MS,
@@ -125,8 +124,10 @@ const wantName = (typed: string): string => typed.trim() || DEFAULT_DEVICE_NAME;
 const PHASE_TEXT: Record<Phase, string> = {
   idle: 'Idle',
   erasing: 'Erasing the target slot',
+  resuming: 'Continuing the upload',
   uploading: 'Uploading',
   finalizing: 'Verifying the image',
+  probation: 'Waiting for the board to confirm its new firmware',
   done: 'Done',
 };
 
@@ -306,10 +307,6 @@ function Field(props: {
   );
 }
 
-/** One transfer attempt's outcome, plus the one reason not to try again that
- * the transfer itself cannot know: the settings before it were refused. */
-type UploadStep = OtaOutcome & { stopped?: boolean };
-
 /** Where the settings that ride along with an upload have got to. */
 type CfgStage = 'pending' | 'stored' | 'deferred' | 'none';
 
@@ -357,6 +354,9 @@ export default function App() {
   const [sendCfg, setSendCfg] = useState(false);
 
   const sessionRef = useRef<OtaSession | null>(null);
+  // Cancel reaches the waits between attempts too (probation, the retry
+  // pause), where there is no session to tell.
+  const cancelRef = useRef(false);
   const busyRef = useRef(false);
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const cfgNameRef = useRef('');
@@ -685,8 +685,14 @@ export default function App() {
       state: sendCfg && cfgPending ? 'pending' : 'none',
     };
 
-    const attemptOnce = async (attempt: number): Promise<UploadStep> => {
-      if (attempt > 1) {
+    cancelRef.current = false;
+    const attemptOnce = async (
+      attempt: number,
+      state: TransferState
+    ): Promise<UploadStep> => {
+      // A board that holds the transfer carries on from its own count, so the
+      // bar is left where it was rather than sent back to zero.
+      if (attempt > 1 && !state.resume) {
         setProgress(null);
         setCommitted(0);
         setPhase('idle');
@@ -707,6 +713,8 @@ export default function App() {
           dropped?.();
         }
       );
+      // START waits until the board has tuned this link - see LINK_TUNE_WAIT_MS.
+      const linkedAt = Date.now();
       try {
         addLog(`connected - ${link.chunkSize} bytes per write`);
 
@@ -773,11 +781,12 @@ export default function App() {
             onDeviceProgress: setCommitted,
             onLog: addLog,
           },
-          { fast: true }
+          { fast: true, state, linkedAt }
         );
         sink = (bytes) => session.pushStatus(bytes);
         dropped = null;
         sessionRef.current = session;
+        if (cancelRef.current) session.cancel();
         return await session.run();
       } finally {
         sessionRef.current = null;
@@ -789,22 +798,19 @@ export default function App() {
     // radio to itself: the live list stops listening and drops any background
     // read, and asks the board again once it has had time to reboot.
     const run = async (): Promise<void> => {
-      // The desktop backend's policy: a link failure gets two more tries, two
-      // seconds apart - the board keeps its current firmware until END is
-      // accepted, so starting over is safe. A verdict about the image, or a
-      // cancel, is final.
-      const outcome = await retrying<UploadStep>(attemptOnce, {
-        attempts: 1 + UPLOAD_RETRIES,
-        delayMs: RETRY_DELAY_MS,
-        retryable: (o) => (o.ok ? worthAnotherGo(o.value) : true),
-        onRetry: (attempt, o) => {
-          addLog(
-            `attempt ${attempt - 1} failed: ` +
-              describeAttempt(o, (v) => v.error ?? 'the board did not finish'),
-            'error'
-          );
-          addLog(`retry ${attempt - 1} of ${UPLOAD_RETRIES}`, 'warn');
+      // The desktop backend's policy (src/ota/upload.ts): a link failure gets
+      // two more tries, two seconds apart, and a board that holds the transfer
+      // is asked to continue it; one still checking its last firmware is
+      // waited for. A verdict about the image, or a cancel, is final.
+      const outcome = await uploadWithRetries(attemptOnce, {
+        id: selected,
+        firmware: firmware.bytes,
+        onLog: addLog,
+        onPhase: (p, text) => {
+          setPhase(p);
+          setPhaseText(text ?? '');
         },
+        cancelled: () => cancelRef.current,
       });
 
       if (!outcome.ok) {
@@ -1093,7 +1099,10 @@ export default function App() {
           {uploading && (
             <Pressable
               style={[s.btn, s.btnGhost]}
-              onPress={() => sessionRef.current?.cancel()}
+              onPress={() => {
+                cancelRef.current = true;
+                sessionRef.current?.cancel();
+              }}
             >
               <Text style={s.btnText}>Cancel</Text>
             </Pressable>

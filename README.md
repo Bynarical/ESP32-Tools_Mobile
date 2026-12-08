@@ -131,7 +131,10 @@ chunk — the single biggest lever on BLE OTA time. Nothing acknowledges an
 individual packet any more, so the sender meters itself against the board's
 committed-bytes notifications and never lets more than 16 KB be outstanding.
 That ceiling is not arbitrary: exceed the firmware's receive buffer and the board
-answers `0x21`.
+answers `0x21`. Firmware from ESP32 Tools 1.7.0 on takes a smaller buffer when
+RAM is short and says how big in READY; the window then shrinks to half of it.
+A progress notification that goes missing is read from STAT instead of stalling
+the upload.
 
 Two decisions worth knowing before you change them:
 
@@ -144,9 +147,22 @@ Two decisions worth knowing before you change them:
   upload two more tries, two seconds apart, when the connection is what failed
   — a drop, a stall, a connect that never came up — because the board keeps its
   current firmware until `END` is accepted, so starting over is safe. The same
-  policy runs here (`src/ota/retry.ts`). Codes `0x02`, `0x03` and `0x11` are
+  policy runs here (`src/ota/upload.ts`). Codes `0x02`, `0x03` and `0x11` are
   about the image and come back identical every time, so they end the attempt
   at once; so does a cancel.
+- **A lost link is continued, not restarted** (firmware from ESP32 Tools
+  1.7.0 on). The board holds a transfer whose link dropped for a minute; the
+  next attempt sends `RESUME` and carries on from the board's own count, and an
+  attempt that moved the image at least 4 KB does not use up a retry. A board
+  that let go answers `0x15` and the upload starts over on the same link.
+  Uploading the same image to the same board within two minutes of a failed
+  upload also starts with `RESUME`.
+- **A board fresh from an update is waited for.** New firmware is on probation
+  for its first 30 s and takes no other update. The board says so (`0x16`, with
+  the time left) and the app waits, at most twice; older firmware says `0x03`
+  instead, which gets one 31 s wait before it counts as final. The web page
+  reads `/info` before a Wi-Fi upload for the same reason, and to see whether a
+  Bluetooth upload has the board — where the browser lets it read the answer.
 
 ## Changing the name and Wi-Fi network
 

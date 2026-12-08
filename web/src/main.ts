@@ -21,12 +21,13 @@ import {
   summarizeStored,
 } from '../../src/ota/config';
 import { ConfigSession, type CfgOutcome } from '../../src/ota/configSession';
-import { OtaSession, noOtaOutcome, worthAnotherGo } from '../../src/ota/session';
+import { OtaSession, type TransferState, noOtaOutcome } from '../../src/ota/session';
 import { describeAttempt, retrying } from '../../src/ota/retry';
+import { type UploadStep, forgetHeld, uploadWithRetries } from '../../src/ota/upload';
 import {
+  DEVICE_ERRORS,
   RETRY_DELAY_MS,
   SETTINGS_ATTEMPTS,
-  UPLOAD_RETRIES,
 } from '../../src/ota/protocol';
 
 import {
@@ -46,9 +47,11 @@ import {
 } from './transport/webble';
 import {
   DEFAULT_PORT,
+  bleUploadRunning,
   probe,
   splitHostPort,
   uploadOverWifi,
+  waitOutProbation,
   watchReboot,
 } from './transport/wifi';
 
@@ -331,8 +334,20 @@ async function writeSettingsOnly(): Promise<void> {
   }
 }
 
-/** One BLE attempt: connect, optionally store settings, then transfer. */
-async function bleAttempt(firmware: LoadedFirmware, cfg: BoardConfig | null) {
+/**
+ * One BLE attempt: connect, store settings if they are still pending, then
+ * transfer.
+ *
+ * Settings go in once per upload, on the first attempt that gets that far, as
+ * in the mobile app: a board that is holding a transfer whose link was lost
+ * lets go of it when settings are written, so storing them again on every
+ * retry would throw away what RESUME carries on from.
+ */
+async function bleAttempt(
+  firmware: LoadedFirmware,
+  pending: { cfg: BoardConfig | null },
+  state: TransferState
+): Promise<UploadStep> {
   if (!S.device) throw new Error('No board chosen.');
 
   let sink: ((b: Uint8Array) => void) | null = null;
@@ -346,6 +361,8 @@ async function bleAttempt(firmware: LoadedFirmware, cfg: BoardConfig | null) {
       dropped?.();
     }
   );
+  // START waits until the board has tuned this link - see LINK_TUNE_WAIT_MS.
+  const linkedAt = Date.now();
 
   try {
     log(`connected - ${link.chunkSize} bytes per write`);
@@ -357,6 +374,7 @@ async function bleAttempt(firmware: LoadedFirmware, cfg: BoardConfig | null) {
       return noOtaOutcome();
     }
 
+    const cfg = pending.cfg;
     if (cfg) {
       setPhase('storing the settings');
       const cfgSession = new ConfigSession(link, {
@@ -366,6 +384,7 @@ async function bleAttempt(firmware: LoadedFirmware, cfg: BoardConfig | null) {
       sink = (b) => cfgSession.pushStatus(b);
       dropped = () => cfgSession.noteDisconnected();
       const outcome = await cfgSession.apply(cfg, false);
+      if (outcome.ok || outcome.unsupported) pending.cfg = null;
       if (outcome.ok) {
         log('settings stored - they apply when the board reboots into the new image');
       } else if (outcome.unsupported) {
@@ -398,7 +417,7 @@ async function bleAttempt(firmware: LoadedFirmware, cfg: BoardConfig | null) {
           setProgress(p.sent, p.total, p.bytesPerSecond, p.etaSeconds),
         onLog: log,
       },
-      { fast: true }
+      { fast: true, state, linkedAt }
     );
     sink = (b) => session.pushStatus(b);
     dropped = null;
@@ -419,20 +438,23 @@ async function runBle(firmware: LoadedFirmware): Promise<void> {
     log(`settings to store: ${describeConfig(cfg)}`);
   }
 
-  // The desktop backend's policy, imported rather than restated: a link
-  // failure gets two more tries two seconds apart, a verdict about the image
-  // does not.
-  const outcome = await retrying(
-    () => bleAttempt(firmware, cfg),
+  // The desktop backend's policy, imported rather than restated
+  // (src/ota/upload.ts): a link failure gets two more tries two seconds apart,
+  // a board that holds the transfer is asked to continue it, one still
+  // checking its last firmware is waited for; a verdict about the image is
+  // final.
+  if (!S.device) throw new Error('No board chosen.');
+  const pending = { cfg };
+  const v = await uploadWithRetries(
+    (_n, state) => bleAttempt(firmware, pending, state),
     {
-      attempts: UPLOAD_RETRIES + 1,
-      delayMs: RETRY_DELAY_MS,
-      retryable: (o) => (o.ok ? worthAnotherGo(o.value) : true),
-      onRetry: (attempt) => log(`retrying - attempt ${attempt}`, 'warn'),
+      id: S.device.id,
+      firmware: firmware.bytes,
+      onLog: log,
+      onPhase: (p, text) => setPhase(text ? `${p} - ${text}` : p),
     }
   );
 
-  const v = outcome as { ok: boolean; error?: string; hint?: string };
   if (v.ok) {
     setPhase('done');
     log('the board accepted the image and is rebooting into it');
@@ -466,6 +488,28 @@ async function runWifi(firmware: LoadedFirmware): Promise<void> {
   }
 
   abort = new AbortController();
+  // Both read /info, which only a page served by the board itself may do;
+  // from anywhere else they say nothing and the upload goes ahead as before.
+  const phase = (p: string, text?: string) => setPhase(text ? `${p} - ${text}` : p);
+  if (!(await waitOutProbation(host, port, sameOrigin, {
+    onLog: log,
+    onPhase: phase,
+    signal: abort.signal,
+  }))) {
+    finish(false, 'Cancelled.');
+    return;
+  }
+  if (await bleUploadRunning(host, port, sameOrigin)) {
+    // Bluetooth would be refused just the same while it runs.
+    finish(
+      false,
+      'The board is taking an upload over Bluetooth right now - from another ' +
+        'app or device.',
+      DEVICE_ERRORS[0x14].hint
+    );
+    return;
+  }
+
   const outcome = await uploadOverWifi(host, port, firmware.bytes, {
     sameOrigin,
     onProgress: (p) =>
@@ -483,6 +527,9 @@ async function runWifi(firmware: LoadedFirmware): Promise<void> {
     finish(false, outcome.error ?? 'The upload failed.', outcome.hint);
     return;
   }
+  // The board let go of any Bluetooth upload it was holding to take this one,
+  // so there is nothing left for a RESUME to continue.
+  forgetHeld(S.device?.id);
   if (outcome.confirmed) {
     finish(true, 'Upload complete. The board accepted the image and is rebooting.');
     return;

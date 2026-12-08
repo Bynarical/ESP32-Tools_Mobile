@@ -353,6 +353,23 @@ export class BoardLink implements OtaIo, CfgIo {
   }
 
   /**
+   * Read STAT - the committed byte count, without waiting for a notification.
+   * What a RESUME carries on from, and how a lost progress notify is
+   * recovered. STAT is readable without encryption. Should the platform also
+   * hand the value to the STAT monitor, the session sees `[EV_PROGRESS, n]`
+   * twice, which is harmless: its count only ever moves up.
+   */
+  async readStatus(): Promise<Uint8Array> {
+    const c = await this.device.readCharacteristicForService(SVC_UUID, STAT_UUID);
+    return c.value ? fromBase64(c.value) : new Uint8Array();
+  }
+
+  /** Whether the link is still up; asked after a STAT read failed. */
+  isConnected(): Promise<boolean> {
+    return this.device.isConnected();
+  }
+
+  /**
    * Read the board's stored settings.
    *
    * Firmware built before settings-over-BLE existed simply has no ff05, and the

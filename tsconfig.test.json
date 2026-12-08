@@ -21,6 +21,7 @@
     "src/ota/config.ts",
     "src/ota/configSession.ts",
     "src/ota/retry.ts",
+    "src/ota/upload.ts",
     "src/ota/advert.ts",
     "src/ota/endpoint.ts",
     "src/ota/watch.ts",

@@ -9,7 +9,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { baseUrl, parsePing, splitHostPort } from '../src/transport/wifiParse';
+import {
+  baseUrl,
+  infoProbationLeftMs,
+  infoSaysBleUpload,
+  isBusyRefusal,
+  parsePing,
+  splitHostPort,
+} from '../src/transport/wifiParse';
 
 test('a real /ping answer is accepted and its identity kept', () => {
   const body = JSON.stringify({
@@ -82,4 +89,47 @@ test('splitHostPort separates what was typed, with a fallback port', () => {
     port: 8080,
   });
   assert.deepEqual(splitHostPort(''), { host: '', port: 80 });
+});
+
+// /info before POST /ota - ESP32-Tools' probation_left() and
+// ble_upload_running(), checked the way probation_check.py and cross_check.py
+// check them.
+
+test('/info: how long a board on probation still needs', () => {
+  assert.equal(
+    infoProbationLeftMs(200, '{"state":"pending","probation_ms":12500,"uptime":18}'),
+    12500,
+    'current firmware says so'
+  );
+  assert.equal(
+    infoProbationLeftMs(200, '{"state":"pending","uptime":18}'),
+    12000,
+    'older firmware: 30 s less the uptime'
+  );
+  assert.equal(infoProbationLeftMs(200, '{"state":"pending","uptime":45}'), 1000, 'at least 1 s');
+  assert.equal(infoProbationLeftMs(200, '{"state":"pending"}'), 30000, 'nothing else said: 30 s');
+  assert.equal(
+    infoProbationLeftMs(200, '{"state":"pending","probation_ms":0}'),
+    null,
+    'committed a moment ago'
+  );
+  assert.equal(infoProbationLeftMs(200, '{"state":"valid","probation_ms":0,"uptime":99}'), null);
+  assert.equal(infoProbationLeftMs(200, '<!doctype html>'), null, 'not JSON: no wait');
+  assert.equal(infoProbationLeftMs(404, ''), null, 'no /info: no wait');
+  assert.equal(infoProbationLeftMs(200, '[1,2]'), null);
+});
+
+test('/info: a Bluetooth upload in progress', () => {
+  assert.equal(infoSaysBleUpload(200, '{"state":"valid","ble_upload":true}'), true);
+  assert.equal(infoSaysBleUpload(200, '{"state":"valid","ble_upload":false}'), false);
+  assert.equal(infoSaysBleUpload(200, '{"state":"valid"}'), false, 'older /info without it');
+  assert.equal(infoSaysBleUpload(200, '{"ble_upload":"true"}'), false, 'only a real true');
+  assert.equal(infoSaysBleUpload(200, 'not json'), false);
+  assert.equal(infoSaysBleUpload(500, '{"ble_upload":true}'), false);
+});
+
+test('a POST refused as busy is told apart from a rejected image', () => {
+  assert.equal(isBusyRefusal('busy: a Bluetooth upload is in progress'), true);
+  assert.equal(isBusyRefusal('image rejected (signature or validation failure)'), false);
+  assert.equal(isBusyRefusal(''), false);
 });

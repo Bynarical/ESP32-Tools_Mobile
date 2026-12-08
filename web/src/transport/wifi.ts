@@ -24,15 +24,21 @@
  * The parsing half is pure and tested; only the transfer half touches XHR.
  */
 
+import { DEVICE_ERRORS, PROBATION_DEFAULT_MS } from '../../../src/ota/protocol';
 import {
   COMEBACK_POLL_MS,
   COMEBACK_SETTLE_MS,
   COMEBACK_TIMEOUT_MS,
   DEFAULT_PORT,
+  INFO_PATH,
   OTA_PATH,
   PING_PATH,
+  PROBATION_WAIT_MAX_MS,
   PROBE_TIMEOUT_MS,
   baseUrl,
+  infoProbationLeftMs,
+  infoSaysBleUpload,
+  isBusyRefusal,
   parsePing,
 } from './wifiParse';
 
@@ -167,6 +173,99 @@ export async function alive(
   }
 }
 
+/**
+ * GET /info, when this page may read the answer.
+ *
+ * Cross-origin it may not (the firmware sends no CORS headers), and the
+ * checks that read it go ahead as they do with firmware from before /info
+ * said anything - the upload is sent, and a refusal is reported as it comes.
+ */
+async function readInfo(
+  host: string,
+  port: number,
+  sameOrigin: boolean,
+  timeoutMs = PROBE_TIMEOUT_MS
+): Promise<{ status: number; body: string } | null> {
+  if (!sameOrigin) return null;
+  try {
+    const res = await fetch(`${baseUrl(host, port)}${INFO_PATH}`, {
+      cache: 'no-store',
+      signal: timeoutSignal(timeoutMs),
+    });
+    return { status: res.status, body: await res.text() };
+  } catch {
+    return null;
+  }
+}
+
+/** Milliseconds until the board takes an update, or null - see infoProbationLeftMs. */
+export async function probationLeft(
+  host: string,
+  port: number,
+  sameOrigin: boolean
+): Promise<number | null> {
+  const r = await readInfo(host, port, sameOrigin);
+  return r ? infoProbationLeftMs(r.status, r.body) : null;
+}
+
+/** Whether the board is taking an image over Bluetooth right now. */
+export async function bleUploadRunning(
+  host: string,
+  port: number,
+  sameOrigin: boolean
+): Promise<boolean> {
+  const r = await readInfo(host, port, sameOrigin);
+  return r ? infoSaysBleUpload(r.status, r.body) : false;
+}
+
+/**
+ * Hold the upload while the board is still checking its last firmware.
+ *
+ * Mirrors `_wait_out_probation` in the daemon. A board takes no update for its
+ * first 30 s on new firmware; uploading again right after an upload - the
+ * usual way to try a fix - used to fail there with a dropped connection.
+ * Resolves false when the user cancelled while it waited.
+ */
+export async function waitOutProbation(
+  host: string,
+  port: number,
+  sameOrigin: boolean,
+  opts: {
+    onLog?: (msg: string, level?: 'info' | 'warn' | 'error') => void;
+    onPhase?: (phase: string, text?: string) => void;
+    signal?: AbortSignal;
+  } = {}
+): Promise<boolean> {
+  const deadline = Date.now() + PROBATION_WAIT_MAX_MS;
+  let told = false;
+  for (;;) {
+    const left = await probationLeft(host, port, sameOrigin);
+    if (left === null) return true;
+    if (Date.now() >= deadline) {
+      opts.onLog?.(
+        'the board still says it is checking its new firmware - uploading anyway',
+        'warn'
+      );
+      return true;
+    }
+    if (!told) {
+      told = true;
+      opts.onLog?.(
+        `the board got new firmware ${Math.round(PROBATION_DEFAULT_MS / 1000)} s ` +
+          'ago or less and confirms it after 30 s of running; it takes no other ' +
+          `update until then - waiting ${Math.round(left / 1000)} s`,
+        'warn'
+      );
+      opts.onPhase?.('probation', `${Math.round(left / 1000)} s`);
+    }
+    const end = Date.now() + Math.min(left + 500, 5_000);
+    while (Date.now() < end) {
+      if (opts.signal?.aborted) return false;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+}
+
 export interface UploadProgress {
   sent: number;
   total: number;
@@ -266,14 +365,18 @@ export function uploadOverWifi(
         settle({ ok: true, confirmed: true });
         return;
       }
+      // Another upload has the slot - a Bluetooth one, from this page or
+      // another app. Checked before anything that reads as a bad image.
+      const busy = isBusyRefusal(body);
       settle({
         ok: false,
         confirmed: true,
-        error: `The board rejected the image (HTTP ${status}${
+        error: `${busy ? 'The board is busy with another upload' : 'The board rejected the image'} (HTTP ${status}${
           xhr.statusText ? ' ' + xhr.statusText : ''
         })${body ? ': ' + body : ''}`,
-        hint:
-          status === 400
+        hint: busy
+          ? DEVICE_ERRORS[0x14].hint
+          : status === 400
             ? 'The firmware answers 400 when the image is larger than the OTA ' +
               'slot, or when Content-Length was missing.'
             : undefined,
@@ -300,7 +403,14 @@ export function uploadOverWifi(
         hint:
           'Check that the address is right and that this device is on the ' +
           'same network. If the page is on https, the browser blocks plain ' +
-          'http to the board entirely.',
+          'http to the board entirely.' +
+          // Same-origin these were read from /info before sending; from here
+          // the board's refusal looks exactly like this.
+          (sameOrigin
+            ? ''
+            : ' A board that got new firmware in the last 30 s, or is taking ' +
+              'an upload over Bluetooth, turns an upload away like this too - ' +
+              'wait half a minute and try again.'),
       });
     };
 

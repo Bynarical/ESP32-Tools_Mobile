@@ -272,6 +272,22 @@ export class WebBoardLink implements OtaIo, CfgIo {
       : this.data.writeValueWithoutResponse(bytes);
   }
 
+  /**
+   * Read STAT - the committed byte count, without waiting for a notification.
+   *
+   * Chrome also delivers a read's value as a `characteristicvaluechanged`
+   * event, so the session sees it twice. Harmless: it is `[EV_PROGRESS, n]`
+   * while a transfer is open, and the session only ever moves its count up.
+   */
+  async readStatus(): Promise<Uint8Array> {
+    return bytesOf(await this.stat.readValue());
+  }
+
+  /** Whether the link is still up; asked after a STAT read failed. */
+  async isConnected(): Promise<boolean> {
+    return this.device.gatt?.connected ?? false;
+  }
+
   async readCfg(): Promise<Uint8Array> {
     try {
       const cfg = await this.service.getCharacteristic(CFG_UUID);
