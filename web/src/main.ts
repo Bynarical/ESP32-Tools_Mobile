@@ -709,6 +709,10 @@ function main(): void {
   $('tab-ble').addEventListener('click', () => selectTransport('ble'));
   $('tab-wifi').addEventListener('click', () => selectTransport('wifi'));
   $('clear-log').addEventListener('click', clearLog);
+  // Without this the page has no way to start an upload, and esbuild then
+  // drops run() and everything only it reaches - the whole upload path - from
+  // the bundle without a word, as it did through 1.4.0.
+  $('run').addEventListener('click', () => void run());
 
   renderCaps();
   // Start on whichever transport this address actually allows.

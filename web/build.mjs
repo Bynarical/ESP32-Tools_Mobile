@@ -125,6 +125,25 @@ if (watch || serve) {
     }
   }
 } else {
-  await esbuild.build(options);
+  const result = await esbuild.build({ ...options, metafile: true });
+  // esbuild drops whatever nothing reaches, silently. Through 1.4.0 the Upload
+  // button had no click handler, so the whole upload path was left out and
+  // Pages served a page that could not upload - with every test green, since
+  // the tests import the modules directly. Refuse to ship that again.
+  // metafile.inputs lists every file that was parsed, used or not; what made
+  // it into app.js is the output's own inputs with bytes in the output.
+  const [output] = Object.values(result.metafile.outputs).filter((o) => o.entryPoint);
+  const shipped = Object.entries(output.inputs)
+    .filter(([, use]) => use.bytesInOutput > 0)
+    .map(([p]) => p.replace(/\\/g, '/'));
+  const missing = ['src/ota/session.ts', 'src/ota/upload.ts', 'web/src/transport/wifi.ts']
+    .filter((want) => !shipped.some((p) => p.endsWith(want)));
+  if (missing.length > 0) {
+    console.error(
+      `the bundle leaves out ${missing.join(', ')} - nothing on the page ` +
+        'reaches the upload path (is the Upload button still wired?)'
+    );
+    process.exit(1);
+  }
   console.log(`bundled -> ${outdir}`);
 }
